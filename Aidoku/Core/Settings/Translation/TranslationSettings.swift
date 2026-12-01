@@ -12,6 +12,7 @@ struct TranslationSettings: Sendable {
         [
             enable,
             engine,
+            localModel,
             skipEnglishChapters,
             overlayOpacity,
             fontScale,
@@ -27,6 +28,7 @@ struct TranslationSettings: Sendable {
         return nil
     })
     let engine = SettingsKey<TranslationEngineMode>("Translation.engine", default: .automatic)
+    let localModel = SettingsKey<LocalLLMModel>("Translation.localModel", default: .exaone4_1_2B_Q4)
     let skipEnglishChapters = SettingsKey<Bool>("Translation.skipEnglishChapters", default: false)
     let overlayOpacity = SettingsKey<Double>("Translation.overlayOpacity", default: 0.96)
     let fontScale = SettingsKey<Double>("Translation.fontScale", default: 1)

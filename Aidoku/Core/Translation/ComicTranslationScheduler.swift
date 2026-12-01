@@ -30,9 +30,15 @@ enum ComicTranslationScheduler {
         Task {
             guard !Task.isCancelled else { return }
             let pageIdentifier = context.pageIdentifier
+            let chapterKey = context.chapterIdentifier ?? ComicTranslationService.deriveChapterKey(from: pageIdentifier)
+            let overrideLanguage = await ComicChapterLanguageLock.shared.userOverride(for: chapterKey)?.rawValue ?? "auto"
 
             if !forceRefresh {
-                let cacheKey = ComicTranslationService.shared.cacheKey(for: pageIdentifier, mode: mode)
+                let cacheKey = ComicTranslationService.shared.cacheKey(
+                    for: pageIdentifier,
+                    mode: mode,
+                    sourceLanguage: overrideLanguage
+                )
                 if let cached = await ComicTranslationCache.shared.result(forKey: cacheKey) {
                     guard !Task.isCancelled else { return }
                     await onStateChange(.translated(cached))
@@ -41,7 +47,8 @@ enum ComicTranslationScheduler {
             } else {
                 await ComicTranslationService.shared.invalidateCache(
                     pageIdentifier: pageIdentifier,
-                    mode: mode
+                    mode: mode,
+                    sourceLanguage: overrideLanguage
                 )
             }
 
@@ -65,6 +72,9 @@ enum ComicTranslationScheduler {
             } catch let ComicTranslationError.languagePackNotInstalled(language) {
                 guard !Task.isCancelled else { return }
                 await onStateChange(.needsLanguagePack(language))
+            } catch let ComicTranslationError.localModelNotDownloaded(model) {
+                guard !Task.isCancelled else { return }
+                await onStateChange(.needsLocalModel(model))
             } catch {
                 guard !Task.isCancelled else { return }
                 await onStateChange(.failed(error.localizedDescription))

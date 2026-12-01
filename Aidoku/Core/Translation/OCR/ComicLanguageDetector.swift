@@ -37,10 +37,16 @@ enum ComicLanguageDetector {
     }
 
     private static let spanishDiacritics: Set<Character> = Set("¿¡ñÑáéíóúüÁÉÍÓÚÜ")
+    private static let sentenceStartPunctuation: Set<Character> = Set(".!?¡¿")
+    private static let sentenceOpeningWrappers: Set<Character> = Set("\"'«»“”‘’()[]{}—–-")
     private static let domainRegex = try? NSRegularExpression(
         pattern: #"^[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|net|org|io|tv|kr|jp|es)([/?#].*)?$"#,
         options: [.caseInsensitive]
     )
+    private static let openingPunctuationSpaceRegex = try? NSRegularExpression(pattern: #"([¿¡]) +"#)
+    private static let separatedEllipsisRegex = try? NSRegularExpression(pattern: #"\. \. \."#)
+    private static let trailingPunctuationSpaceRegex = try? NSRegularExpression(pattern: #" +([?!,.;:])"#)
+    private static let doubleDotRegex = try? NSRegularExpression(pattern: #"(?<!\.)\.\.(?!\.)"#)
 
     /// Returns `true` if `text` contains any Hangul scalar.
     static func containsHangul(_ text: String) -> Bool {
@@ -92,6 +98,7 @@ enum ComicLanguageDetector {
         var diacriticBubbles = 0
         var spanishBubbleCount = 0
         var englishBubbleCount = 0
+        var totalWordCount = 0
 
         for bubble in validBubbles {
             if containsSpanishDiacritics(bubble) {
@@ -99,6 +106,7 @@ enum ComicLanguageDetector {
             }
 
             let words = bubble.split(whereSeparator: \.isWhitespace)
+            totalWordCount += words.count
             guard words.count >= 2 else { continue }
 
             let scores = bestSpanishEnglishScores(for: bubble, hasSpanishHint: hasSpanishHint)
@@ -121,7 +129,10 @@ enum ComicLanguageDetector {
         if joinedScores.es >= 0.45 && joinedScores.es >= joinedScores.en {
             return true
         }
-        if hasSpanishHint && joinedScores.en < 0.8 {
+        if hasSpanishHint && totalWordCount <= 2 && englishBubbleCount == 0 {
+            return true
+        }
+        if hasSpanishHint && englishBubbleCount <= diacriticBubbles && joinedScores.en < 0.8 {
             return true
         }
         return false
@@ -220,14 +231,23 @@ enum ComicLanguageDetector {
         }
     }
 
-    /// Normalizes whitespace runs, joining tokens with spaces or compact CJK rules.
+    /// Normalizes whitespace runs, de-hyphenates line breaks, and cleans punctuation spacing or compact CJK joins.
     static func normalizeBubbleText(_ text: String, usesSpaces: Bool) -> String {
+        if usesSpaces {
+            let dehyphenated = dehyphenateLineBreaks(text)
+            let tokens = dehyphenated.split(whereSeparator: \.isWhitespace)
+            guard !tokens.isEmpty else { return "" }
+
+            var normalized = tokens.joined(separator: " ")
+            normalized = replacingMatches(of: openingPunctuationSpaceRegex, in: normalized, with: "$1")
+            normalized = replacingMatches(of: separatedEllipsisRegex, in: normalized, with: "...")
+            normalized = replacingMatches(of: trailingPunctuationSpaceRegex, in: normalized, with: "$1")
+            normalized = replacingMatches(of: doubleDotRegex, in: normalized, with: "...")
+            return normalized
+        }
+
         let tokens = text.split(whereSeparator: \.isWhitespace)
         guard !tokens.isEmpty else { return "" }
-
-        if usesSpaces {
-            return tokens.joined(separator: " ")
-        }
 
         var result = String(tokens[0])
         for token in tokens.dropFirst() {
@@ -237,6 +257,98 @@ enum ComicLanguageDetector {
             result.append(contentsOf: token)
         }
         return result
+    }
+
+    /// Normalizes all-caps Spanish comic text to sentence case for translation while leaving mixed-case and other languages unchanged.
+    static func normalizeForTranslation(_ text: String, language: ComicSourceLanguage) -> String {
+        guard language == .spanish else { return text }
+
+        var latinLetterCount = 0
+        var uppercaseLatinCount = 0
+        for scalar in text.unicodeScalars where isLatinLetterScalar(scalar) {
+            latinLetterCount += 1
+            if CharacterSet.uppercaseLetters.contains(scalar) {
+                uppercaseLatinCount += 1
+            }
+        }
+
+        guard latinLetterCount >= 4, uppercaseLatinCount * 5 >= latinLetterCount * 4 else {
+            return text
+        }
+
+        let spanishLocale = Locale(identifier: "es")
+        let lowered = text.lowercased(with: spanishLocale)
+        var result = ""
+        result.reserveCapacity(lowered.count)
+
+        var shouldCapitalizeNext = true
+        for character in lowered {
+            if sentenceStartPunctuation.contains(character) {
+                shouldCapitalizeNext = true
+                result.append(character)
+            } else if shouldCapitalizeNext && isLetterCharacter(character) {
+                result.append(contentsOf: String(character).uppercased(with: spanishLocale))
+                shouldCapitalizeNext = false
+            } else {
+                if shouldCapitalizeNext && !isSkippableBeforeSentenceCapital(character) {
+                    shouldCapitalizeNext = false
+                }
+                result.append(character)
+            }
+        }
+
+        return result
+    }
+
+    private static func dehyphenateLineBreaks(_ text: String) -> String {
+        guard text.contains("-") else { return text }
+
+        let characters = Array(text)
+        var result: [Character] = []
+        result.reserveCapacity(characters.count)
+
+        var index = 0
+        while index < characters.count {
+            let current = characters[index]
+            if
+                current == "-",
+                let previous = result.last,
+                isLetterCharacter(previous),
+                index + 1 < characters.count,
+                characters[index + 1] == "\n" || characters[index + 1] == "\r\n"
+            {
+                var nextIndex = index + 2
+                while nextIndex < characters.count && (characters[nextIndex] == " " || characters[nextIndex] == "\t") {
+                    nextIndex += 1
+                }
+                if nextIndex < characters.count && isLetterCharacter(characters[nextIndex]) {
+                    index = nextIndex
+                    continue
+                }
+            }
+            result.append(current)
+            index += 1
+        }
+
+        return String(result)
+    }
+
+    private static func replacingMatches(
+        of regex: NSRegularExpression?,
+        in text: String,
+        with template: String
+    ) -> String {
+        guard let regex else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: template)
+    }
+
+    private static func isLetterCharacter(_ character: Character) -> Bool {
+        character.unicodeScalars.first.map(CharacterSet.letters.contains) ?? false
+    }
+
+    private static func isSkippableBeforeSentenceCapital(_ character: Character) -> Bool {
+        character.isWhitespace || sentenceOpeningWrappers.contains(character)
     }
 
     private static func bestSpanishEnglishScores(

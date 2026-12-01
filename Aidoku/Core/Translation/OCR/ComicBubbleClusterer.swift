@@ -151,10 +151,12 @@ enum ComicBubbleClusterer {
     static func clusterAllLines(
         _ lines: [OCRLineObservation],
         imageSize: CGSize,
-        readingRightToLeft: Bool = false
+        readingRightToLeft: Bool = false,
+        image: CGImage? = nil
     ) -> [(text: String, rect: NormalizedRect)] {
         guard !lines.isEmpty, imageSize.width > 0, imageSize.height > 0 else { return [] }
 
+        let buffer = image.flatMap { GrayscaleBuffer(cgImage: $0, fullSize: imageSize) }
         let pixelLines = lines.map { line in
             PixelLine(
                 observation: line,
@@ -182,7 +184,7 @@ enum ComicBubbleClusterer {
                 component.append(pixelLines[currentIndex])
 
                 for candidateIndex in pixelLines.indices where !visited[candidateIndex] {
-                    if areNeighbors(pixelLines[currentIndex], pixelLines[candidateIndex]) {
+                    if areNeighbors(pixelLines[currentIndex], pixelLines[candidateIndex], buffer: buffer) {
                         visited[candidateIndex] = true
                         queue.append(candidateIndex)
                     }
@@ -263,7 +265,17 @@ enum ComicBubbleClusterer {
             && pair.short.pixelRect.width <= pair.vertical.pixelRect.width * 1.6
     }
 
-    private static func areNeighbors(_ lhs: PixelLine, _ rhs: PixelLine) -> Bool {
+    private static func areNeighbors(
+        _ lhs: PixelLine,
+        _ rhs: PixelLine,
+        buffer: GrayscaleBuffer?
+    ) -> Bool {
+        guard areGeometricNeighbors(lhs, rhs) else { return false }
+        guard let buffer else { return true }
+        return !buffer.hasBubbleBorderBetween(lhs.pixelRect, rhs.pixelRect)
+    }
+
+    private static func areGeometricNeighbors(_ lhs: PixelLine, _ rhs: PixelLine) -> Bool {
         let a = lhs.pixelRect
         let b = rhs.pixelRect
 
@@ -423,7 +435,7 @@ enum ComicBubbleClusterer {
 
         rows.sort { $0.centerY < $1.centerY }
 
-        let orderedTexts = rows.flatMap { row in
+        let rowStrings = rows.map { row in
             row.items
                 .sorted { lhs, rhs in
                     if lhs.pixelRect.midX != rhs.pixelRect.midX {
@@ -432,9 +444,10 @@ enum ComicBubbleClusterer {
                     return lhs.pixelRect.midY < rhs.pixelRect.midY
                 }
                 .map(\.observation.text)
+                .joined(separator: " ")
         }
 
-        let rawText = orderedTexts.joined(separator: " ")
+        let rawText = rowStrings.joined(separator: "\n")
         let usesSpaces = ComicLanguageDetector.containsHangul(rawText)
             || ComicLanguageDetector.containsLatinLetters(rawText)
         return ComicLanguageDetector.normalizeBubbleText(rawText, usesSpaces: usesSpaces)
@@ -491,5 +504,229 @@ enum ComicBubbleClusterer {
                 }
                 .map { (text: $0.text, rect: $0.normalizedRect) }
         }
+    }
+}
+
+private struct GrayscaleBuffer {
+    let width: Int
+    let height: Int
+    let pixels: [UInt8]
+    let fullSize: CGSize
+
+    private var scaleX: Double { Double(width) / Double(fullSize.width) }
+    private var scaleY: Double { Double(height) / Double(fullSize.height) }
+
+    init?(cgImage: CGImage, fullSize: CGSize) {
+        let sourceWidth = cgImage.width
+        let sourceHeight = cgImage.height
+        guard sourceWidth > 0, sourceHeight > 0, fullSize.width > 0, fullSize.height > 0 else {
+            return nil
+        }
+
+        var scale = min(1, 600 / Double(sourceWidth))
+        scale = min(scale, 4096 / Double(sourceHeight))
+        let targetWidth = max(1, Int((Double(sourceWidth) * scale).rounded()))
+        let targetHeight = max(1, Int((Double(sourceHeight) * scale).rounded()))
+
+        var buffer = [UInt8](repeating: 255, count: targetWidth * targetHeight)
+        guard
+            let context = CGContext(
+                data: &buffer,
+                width: targetWidth,
+                height: targetHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: targetWidth,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+            )
+        else {
+            return nil
+        }
+
+        let drawRect = CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight)
+        context.interpolationQuality = .low
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(drawRect)
+        context.draw(cgImage, in: drawRect)
+
+        self.width = targetWidth
+        self.height = targetHeight
+        self.pixels = buffer
+        self.fullSize = fullSize
+    }
+
+    func hasBubbleBorderBetween(_ a: CGRect, _ b: CGRect) -> Bool {
+        let verticalGap = max(b.minY - a.maxY, a.minY - b.maxY)
+        let horizontalGap = max(b.minX - a.maxX, a.minX - b.maxX)
+
+        if verticalGap > horizontalGap && verticalGap > 4 {
+            return hasVerticalBorder(between: a, and: b)
+        }
+        if horizontalGap > 4 {
+            return hasHorizontalBorder(between: a, and: b)
+        }
+        return false
+    }
+
+    private func hasVerticalBorder(between a: CGRect, and b: CGRect) -> Bool {
+        let topRect = a.minY <= b.minY ? a : b
+        let bottomRect = a.minY <= b.minY ? b : a
+        guard hasLightBackground(topRect) && hasLightBackground(bottomRect) else { return false }
+
+        let span = spanBounds(for: topRect, and: bottomRect, horizontalSpan: true)
+        let gap = bottomRect.minY - topRect.maxY
+        let inset = gap > 6 ? min(4, max(2, gap * 0.1)) : gap * 0.15
+        let gapStartY = topRect.maxY + inset
+        let gapEndY = bottomRect.minY - inset
+        guard gapEndY > gapStartY else { return false }
+
+        let gapStartRow = clampedRow(floor(gapStartY * scaleY))
+        let gapEndRow = max(gapStartRow, clampedRow(ceil(gapEndY * scaleY) - 1))
+        let topStartRow = clampedRow(floor(topRect.minY * scaleY))
+        let bottomEndRow = max(gapEndRow, clampedRow(ceil(bottomRect.maxY * scaleY) - 1))
+
+        let fractions: [CGFloat] = [0.25, 0.5, 0.75]
+        for fraction in fractions {
+            let col = clampedCol((span.min + (span.max - span.min) * fraction) * scaleX)
+            var gapMinLuma: UInt8 = 255
+            var barrierRow = gapStartRow
+            for row in gapStartRow...gapEndRow {
+                let luma = pixel(col: col, row: row)
+                if luma < gapMinLuma {
+                    gapMinLuma = luma
+                    barrierRow = row
+                }
+            }
+            guard gapMinLuma < 85, topStartRow < barrierRow, barrierRow < bottomEndRow else {
+                return false
+            }
+
+            let colRange = max(col - 1, 0)...min(col + 1, width - 1)
+            let topSideMax = maxLuminance(cols: colRange, rows: topStartRow...(barrierRow - 1))
+            let bottomSideMax = maxLuminance(cols: colRange, rows: (barrierRow + 1)...bottomEndRow)
+            guard
+                topSideMax >= 160,
+                bottomSideMax >= 160,
+                min(topSideMax, bottomSideMax) - Int(gapMinLuma) >= 80
+            else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func hasHorizontalBorder(between a: CGRect, and b: CGRect) -> Bool {
+        let leftRect = a.minX <= b.minX ? a : b
+        let rightRect = a.minX <= b.minX ? b : a
+        guard hasLightBackground(leftRect) && hasLightBackground(rightRect) else { return false }
+
+        let span = spanBounds(for: leftRect, and: rightRect, horizontalSpan: false)
+        let gap = rightRect.minX - leftRect.maxX
+        let inset = gap > 6 ? min(4, max(2, gap * 0.1)) : gap * 0.15
+        let gapStartX = leftRect.maxX + inset
+        let gapEndX = rightRect.minX - inset
+        guard gapEndX > gapStartX else { return false }
+
+        let gapStartCol = clampedCol(floor(gapStartX * scaleX))
+        let gapEndCol = max(gapStartCol, clampedCol(ceil(gapEndX * scaleX) - 1))
+        let leftStartCol = clampedCol(floor(leftRect.minX * scaleX))
+        let rightEndCol = max(gapEndCol, clampedCol(ceil(rightRect.maxX * scaleX) - 1))
+
+        let fractions: [CGFloat] = [0.25, 0.5, 0.75]
+        for fraction in fractions {
+            let row = clampedRow((span.min + (span.max - span.min) * fraction) * scaleY)
+            var gapMinLuma: UInt8 = 255
+            var barrierCol = gapStartCol
+            for col in gapStartCol...gapEndCol {
+                let luma = pixel(col: col, row: row)
+                if luma < gapMinLuma {
+                    gapMinLuma = luma
+                    barrierCol = col
+                }
+            }
+            guard gapMinLuma < 85, leftStartCol < barrierCol, barrierCol < rightEndCol else {
+                return false
+            }
+
+            let rowRange = max(row - 1, 0)...min(row + 1, height - 1)
+            let leftSideMax = maxLuminance(cols: leftStartCol...(barrierCol - 1), rows: rowRange)
+            let rightSideMax = maxLuminance(cols: (barrierCol + 1)...rightEndCol, rows: rowRange)
+            guard
+                leftSideMax >= 160,
+                rightSideMax >= 160,
+                min(leftSideMax, rightSideMax) - Int(gapMinLuma) >= 80
+            else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func hasLightBackground(_ rect: CGRect) -> Bool {
+        let padX: CGFloat = rect.width < 12 ? 4 : 0
+        let padY: CGFloat = rect.height < 12 ? 4 : 0
+        let minX = max(0, rect.minX - padX)
+        let maxX = min(fullSize.width, rect.maxX + padX)
+        let minY = max(0, rect.minY - padY)
+        let maxY = min(fullSize.height, rect.maxY + padY)
+
+        var samples: [UInt8] = []
+        samples.reserveCapacity(25)
+        for yi in 0..<5 {
+            let fy = CGFloat(yi + 1) / 6
+            let row = clampedRow((minY + (maxY - minY) * fy) * scaleY)
+            for xi in 0..<5 {
+                let fx = CGFloat(xi + 1) / 6
+                let col = clampedCol((minX + (maxX - minX) * fx) * scaleX)
+                samples.append(pixel(col: col, row: row))
+            }
+        }
+        samples.sort()
+        return samples[samples.count / 2] >= 140
+    }
+
+    private func spanBounds(for a: CGRect, and b: CGRect, horizontalSpan: Bool) -> (min: CGFloat, max: CGFloat) {
+        let minA = horizontalSpan ? a.minX : a.minY
+        let maxA = horizontalSpan ? a.maxX : a.maxY
+        let midA = horizontalSpan ? a.midX : a.midY
+        let minB = horizontalSpan ? b.minX : b.minY
+        let maxB = horizontalSpan ? b.maxX : b.maxY
+        let midB = horizontalSpan ? b.midX : b.midY
+        let limit = horizontalSpan ? fullSize.width : fullSize.height
+
+        let overlapMin = max(minA, minB)
+        let overlapMax = min(maxA, maxB)
+        if overlapMax - overlapMin >= 4 {
+            return (overlapMin, overlapMax)
+        }
+        let centerMin = min(midA, midB)
+        let centerMax = max(midA, midB)
+        if centerMax - centerMin >= 4 {
+            return (centerMin, centerMax)
+        }
+        let center = (midA + midB) * 0.5
+        return (max(0, center - 4), min(limit, center + 4))
+    }
+
+    private func maxLuminance(cols: ClosedRange<Int>, rows: ClosedRange<Int>) -> Int {
+        var best = 0
+        for row in rows {
+            for col in cols {
+                best = max(best, Int(pixel(col: col, row: row)))
+            }
+        }
+        return best
+    }
+
+    private func pixel(col: Int, row: Int) -> UInt8 {
+        pixels[row * width + col]
+    }
+
+    private func clampedCol(_ value: Double) -> Int {
+        min(max(Int(value), 0), width - 1)
+    }
+
+    private func clampedRow(_ value: Double) -> Int {
+        min(max(Int(value), 0), height - 1)
     }
 }

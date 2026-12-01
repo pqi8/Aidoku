@@ -15,15 +15,23 @@ import FoundationModels
 actor ComicTranslationService {
     static let shared = ComicTranslationService()
 
+    private static let maxChapterHistoryEntries = 12
+    private static let maxChapterHistoryLines = 5
+
     private let cache: ComicTranslationCache
+    private let languageLock: ComicChapterLanguageLock
     private let llmAvailabilityProvider: @Sendable () -> Bool
     private let primaryEngineBuilder: (@Sendable (TranslationEngineMode) -> (
         primary: any ComicTranslationEngine,
         fallback: (any ComicTranslationEngine)?
     ))?
 
+    private var chapterHistory: [String: [String]] = [:]
+    private var chapterHistoryOrder: [String] = []
+
     init(
         cache: ComicTranslationCache = .shared,
+        languageLock: ComicChapterLanguageLock = .shared,
         llmAvailabilityProvider: (@Sendable () -> Bool)? = nil,
         primaryEngineBuilder: (@Sendable (TranslationEngineMode) -> (
             primary: any ComicTranslationEngine,
@@ -31,17 +39,45 @@ actor ComicTranslationService {
         ))? = nil
     ) {
         self.cache = cache
+        self.languageLock = languageLock
         self.llmAvailabilityProvider = llmAvailabilityProvider ?? { Self.defaultIsLLMAvailable() }
         self.primaryEngineBuilder = primaryEngineBuilder
     }
 
-    nonisolated func cacheKey(for pageIdentifier: String, mode: TranslationEngineMode) -> String {
+    static func deriveChapterKey(from pageIdentifier: String) -> String {
+        let pipeParts = pageIdentifier.split(separator: "|", omittingEmptySubsequences: false)
+        if pipeParts.count >= 2 {
+            return "\(pipeParts[0])|\(pipeParts[1])"
+        }
+        let slashParts = pageIdentifier.split(separator: "/", omittingEmptySubsequences: false)
+        if slashParts.count >= 2 {
+            return slashParts.dropLast().joined(separator: "/")
+        }
+        return pageIdentifier
+    }
+
+    nonisolated func cacheKey(
+        for pageIdentifier: String,
+        mode: TranslationEngineMode,
+        sourceLanguage: String = "auto"
+    ) -> String {
         let (primary, _) = resolveEngines(for: mode)
         return ComicTranslationCache.makeCacheKey(
             pageIdentifier: pageIdentifier,
             engineId: primary.id,
-            sourceLanguage: "auto"
+            sourceLanguage: sourceLanguage
         )
+    }
+
+    func clearChapterHistory(for chapterKey: String?) {
+        guard
+            let trimmed = chapterKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !trimmed.isEmpty
+        else {
+            return
+        }
+        chapterHistory.removeValue(forKey: trimmed)
+        chapterHistoryOrder.removeAll { $0 == trimmed }
     }
 
     func translatePage(
@@ -52,23 +88,38 @@ actor ComicTranslationService {
     ) async throws -> PageTranslationResult {
         try Task.checkCancellation()
 
+        let chapterKey = context.chapterIdentifier ?? Self.deriveChapterKey(from: context.pageIdentifier)
+        let userOverrideLanguage = await languageLock.userOverride(for: chapterKey)
+        let cacheSourceLanguage = userOverrideLanguage?.rawValue ?? "auto"
+
         let (primary, fallback) = resolveEngines(for: mode)
         let primaryKey = ComicTranslationCache.makeCacheKey(
             pageIdentifier: context.pageIdentifier,
             engineId: primary.id,
-            sourceLanguage: "auto"
+            sourceLanguage: cacheSourceLanguage
         )
 
         if !forceRefresh, let cached = await cache.result(forKey: primaryKey) {
+            recordChapterHistory(for: chapterKey, lines: cached.bubbles.map(\.translatedText))
             return cached
         }
 
+        let effectiveLanguageHint = await languageLock.effectiveLanguageHint(
+            for: chapterKey,
+            explicitChapterLanguage: context.chapterLanguage
+        )
         let extracted = try await KoreanComicOCR.extractPage(
             from: image,
-            chapterLanguageHint: context.chapterLanguage,
+            chapterLanguageHint: effectiveLanguageHint,
             readingRightToLeft: context.readingRightToLeft
         )
         try Task.checkCancellation()
+
+        await languageLock.recordDetection(
+            chapterKey: chapterKey,
+            detectedLanguage: extracted.detectedLanguage,
+            bubbles: extracted.bubbles
+        )
 
         guard !extracted.bubbles.isEmpty, let detectedLanguage = extracted.detectedLanguage else {
             return PageTranslationResult(
@@ -81,6 +132,16 @@ actor ComicTranslationService {
             )
         }
 
+        let recentHistory = recentLines(forChapterKey: chapterKey)
+        let previousLines = context.previousBubbles.isEmpty ? recentHistory : context.previousBubbles
+        let enrichedContext = PageTranslationContext(
+            pageIdentifier: context.pageIdentifier,
+            chapterIdentifier: chapterKey,
+            chapterLanguage: effectiveLanguageHint,
+            previousBubbles: previousLines,
+            readingRightToLeft: context.readingRightToLeft
+        )
+
         let groupedByLanguage = Dictionary(grouping: extracted.bubbles, by: \.sourceLanguage)
         let usedEngineId: String
         let translatedBubbles: [TranslatedBubble]
@@ -89,7 +150,7 @@ actor ComicTranslationService {
             (usedEngineId, translatedBubbles) = try await translateBubbles(
                 groupBubbles,
                 sourceLanguage: singleLanguage,
-                context: context,
+                context: enrichedContext,
                 primary: primary,
                 fallback: fallback
             )
@@ -115,7 +176,7 @@ actor ComicTranslationService {
                     let (groupEngineId, groupTranslated) = try await translateBubbles(
                         groupBubbles,
                         sourceLanguage: language,
-                        context: context,
+                        context: enrichedContext,
                         primary: primary,
                         fallback: fallback
                     )
@@ -165,6 +226,7 @@ actor ComicTranslationService {
             bubbles: translatedBubbles,
             createdAt: Date()
         )
+        recordChapterHistory(for: chapterKey, lines: translatedBubbles.map(\.translatedText))
         await cache.store(result)
         return result
     }
@@ -179,6 +241,23 @@ actor ComicTranslationService {
         try Task.checkCancellation()
         guard !bubbles.isEmpty else { return (primary.id, []) }
 
+        let normalizedBubbles = bubbles.map { bubble in
+            let normalizedText = ComicLanguageDetector.normalizeForTranslation(
+                bubble.text,
+                language: sourceLanguage
+            )
+            guard normalizedText != bubble.text else { return bubble }
+            return OCRTextBubble(
+                id: bubble.id,
+                text: normalizedText,
+                normalizedRect: bubble.normalizedRect,
+                backgroundColor: bubble.backgroundColor,
+                textColor: bubble.textColor,
+                isArtworkBackdrop: bubble.isArtworkBackdrop,
+                sourceLanguage: bubble.sourceLanguage
+            )
+        }
+
         let sourceLocaleLanguage = sourceLanguage.localeLanguage
         let targetLanguage = Locale.Language(identifier: "en")
 
@@ -187,7 +266,7 @@ actor ComicTranslationService {
 
         do {
             translatedStrings = try await primary.translate(
-                bubbles: bubbles,
+                bubbles: normalizedBubbles,
                 sourceLanguage: sourceLocaleLanguage,
                 targetLanguage: targetLanguage,
                 context: context
@@ -207,7 +286,7 @@ actor ComicTranslationService {
                 "Primary translation engine \(primary.id) failed: \(error.localizedDescription). Falling back to \(fallback.id)."
             )
             translatedStrings = try await fallback.translate(
-                bubbles: bubbles,
+                bubbles: normalizedBubbles,
                 sourceLanguage: sourceLocaleLanguage,
                 targetLanguage: targetLanguage,
                 context: context
@@ -236,22 +315,54 @@ actor ComicTranslationService {
         return (usedEngineId, translatedBubbles)
     }
 
-    func invalidateCache(pageIdentifier: String, mode: TranslationEngineMode) async {
+    func invalidateCache(
+        pageIdentifier: String,
+        mode: TranslationEngineMode,
+        sourceLanguage: String = "auto"
+    ) async {
         let (primary, fallback) = resolveEngines(for: mode)
         let primaryKey = ComicTranslationCache.makeCacheKey(
             pageIdentifier: pageIdentifier,
             engineId: primary.id,
-            sourceLanguage: "auto"
+            sourceLanguage: sourceLanguage
         )
         await cache.remove(forKey: primaryKey)
         if let fallback {
             let fallbackKey = ComicTranslationCache.makeCacheKey(
                 pageIdentifier: pageIdentifier,
                 engineId: fallback.id,
-                sourceLanguage: "auto"
+                sourceLanguage: sourceLanguage
             )
             await cache.remove(forKey: fallbackKey)
         }
+    }
+
+    private func recentLines(forChapterKey chapterKey: String) -> [String] {
+        guard !chapterKey.isEmpty, let lines = chapterHistory[chapterKey] else { return [] }
+        touchChapterHistoryKey(chapterKey)
+        return lines
+    }
+
+    private func recordChapterHistory(for chapterKey: String, lines: [String]) {
+        guard !chapterKey.isEmpty else { return }
+        let cleaned = lines
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return }
+
+        let combined = (chapterHistory[chapterKey] ?? []) + cleaned
+        chapterHistory[chapterKey] = Array(combined.suffix(Self.maxChapterHistoryLines))
+        touchChapterHistoryKey(chapterKey)
+
+        while chapterHistoryOrder.count > Self.maxChapterHistoryEntries && !chapterHistoryOrder.isEmpty {
+            let evicted = chapterHistoryOrder.removeFirst()
+            chapterHistory.removeValue(forKey: evicted)
+        }
+    }
+
+    private func touchChapterHistoryKey(_ chapterKey: String) {
+        chapterHistoryOrder.removeAll { $0 == chapterKey }
+        chapterHistoryOrder.append(chapterKey)
     }
 
     nonisolated private func resolveEngines(
@@ -265,6 +376,8 @@ actor ComicTranslationService {
         switch mode {
             case .appleTranslation:
                 return (fallbackEngine, nil)
+            case .localLLM:
+                return (LlamaCPPTranslationEngine(model: AppSettings.translation.localModel.get()), nil)
             case .appleIntelligence:
                 #if canImport(FoundationModels)
                 if #available(iOS 26.0, *) {

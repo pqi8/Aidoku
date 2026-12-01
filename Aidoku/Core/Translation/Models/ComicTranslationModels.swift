@@ -229,17 +229,20 @@ struct PageTranslationResult: Codable, Equatable, Sendable {
 
 struct PageTranslationContext: Sendable {
     let pageIdentifier: String
+    let chapterIdentifier: String?
     let chapterLanguage: String?
     let previousBubbles: [String]
     let readingRightToLeft: Bool
 
     init(
         pageIdentifier: String,
+        chapterIdentifier: String? = nil,
         chapterLanguage: String? = nil,
         previousBubbles: [String] = [],
         readingRightToLeft: Bool = false
     ) {
         self.pageIdentifier = pageIdentifier
+        self.chapterIdentifier = chapterIdentifier
         self.chapterLanguage = chapterLanguage
         self.previousBubbles = previousBubbles
         self.readingRightToLeft = readingRightToLeft
@@ -251,6 +254,7 @@ enum PageTranslationState: Sendable {
     case translating
     case translated(PageTranslationResult)
     case needsLanguagePack(ComicSourceLanguage)
+    case needsLocalModel(LocalLLMModel)
     case failed(String)
 }
 
@@ -258,6 +262,7 @@ enum ComicTranslationError: Error, LocalizedError, Sendable {
     case unsupportedOS
     case unsupportedLanguagePair
     case languagePackNotInstalled(ComicSourceLanguage)
+    case localModelNotDownloaded(LocalLLMModel)
     case appleIntelligenceUnavailable(String)
     case emptyImage
     case translationFailed(String)
@@ -271,6 +276,8 @@ enum ComicTranslationError: Error, LocalizedError, Sendable {
                 NSLocalizedString("TRANSLATION_ERROR_UNSUPPORTED_PAIR")
             case let .languagePackNotInstalled(language):
                 String(format: NSLocalizedString("TRANSLATION_ERROR_PACK_REQUIRED_FORMAT"), language.displayName)
+            case let .localModelNotDownloaded(model):
+                String(format: NSLocalizedString("TRANSLATION_ERROR_LOCAL_MODEL_REQUIRED_FORMAT"), model.displayName)
             case let .appleIntelligenceUnavailable(reason):
                 reason
             case .emptyImage:

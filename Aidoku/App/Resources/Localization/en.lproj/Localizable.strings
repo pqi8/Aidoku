@@ -923,6 +923,18 @@
 "TRANSLATION_ENGINE_AUTOMATIC" = "Automatic";
 "TRANSLATION_ENGINE_APPLE_INTELLIGENCE" = "Apple Intelligence";
 "TRANSLATION_ENGINE_APPLE_TRANSLATE" = "Apple Translation";
+"TRANSLATION_ENGINE_LOCAL_LLM" = "Local EXAONE / GGUF";
+"TRANSLATION_LOCAL_MODEL" = "Local Model";
+"TRANSLATION_LOCAL_MODELS" = "Local Models (EXAONE / GGUF)";
+"TRANSLATION_USE_MODEL" = "Use";
+"TRANSLATION_LOCAL_MODEL_DOWNLOADED" = "Downloaded";
+"TRANSLATION_LOCAL_MODEL_NOT_DOWNLOADED" = "Not downloaded";
+"TRANSLATION_LOCAL_MODEL_DOWNLOADING_FORMAT" = "Downloading (%i%%)";
+"TRANSLATION_LOCAL_MODEL_DOWNLOADING_BANNER_FORMAT" = "Downloading %@";
+"TRANSLATION_LOCAL_MODEL_REQUIRED_BANNER_FORMAT" = "Download %@ to translate locally on-device.";
+"TRANSLATION_SOURCE_LANGUAGE" = "Source Language";
+"TRANSLATION_LANGUAGE_AUTO" = "Auto-Detect";
+"TRANSLATION_LANGUAGE_DETECTED_FORMAT" = "Detected: %@";
 "TRANSLATION_LANG_KOREAN" = "Korean";
 "TRANSLATION_LANG_JAPANESE" = "Japanese";
 "TRANSLATION_LANG_CHINESE_SIMPLIFIED" = "Chinese (Simplified)";
@@ -957,4 +969,5 @@
 "TRANSLATION_ERROR_UNSUPPORTED_OS" = "On-device translation requires iOS 18 or later.";
 "TRANSLATION_ERROR_UNSUPPORTED_PAIR" = "This language pair is not supported for translation.";
 "TRANSLATION_ERROR_PACK_REQUIRED_FORMAT" = "The %@ → English translation pack is not installed.";
+"TRANSLATION_ERROR_LOCAL_MODEL_REQUIRED_FORMAT" = "Download %@ in Settings → Translation → Status & Cache to translate locally.";
 "TRANSLATION_ERROR_EMPTY_IMAGE" = "Unable to read page image for translation.";

@@ -13,13 +13,15 @@ import UIKit
 @available(iOS 18.0, *)
 @MainActor
 final class ReaderTranslationCoordinator {
-    private enum BannerKind: Equatable {
+    fileprivate enum BannerKind: Equatable {
         case translating
         case needsLanguagePack(ComicSourceLanguage)
+        case needsLocalModel(LocalLLMModel)
+        case downloadingLocalModel(LocalLLMModel)
         case error(String)
     }
 
-    private final class BannerControl: UIControl {
+    fileprivate final class BannerControl: UIControl {
         weak var capsuleBlurView: UIVisualEffectView?
 
         override func layoutSubviews() {
@@ -33,6 +35,7 @@ final class ReaderTranslationCoordinator {
     private weak var owner: ReaderViewController?
     private var sessionEnabledOverride: Bool?
     private var lastEngineMode = AppSettings.translation.engine.get()
+    private var lastLocalModel = AppSettings.translation.localModel.get()
     private var lastActiveState: Bool?
 
     #if canImport(Translation)
@@ -45,10 +48,11 @@ final class ReaderTranslationCoordinator {
     }()
     #endif
 
-    private var bannerView: BannerControl?
-    private var currentBannerKind: BannerKind?
-    private var bannerDismissTask: Task<Void, Never>?
+    fileprivate var bannerView: BannerControl?
+    fileprivate var currentBannerKind: BannerKind?
+    fileprivate var bannerDismissTask: Task<Void, Never>?
     private var languagePackDownloadTask: Task<Void, Never>?
+    private var localModelDownloadTask: Task<Void, Never>?
 
     var isActiveForCurrentChapter: Bool {
         if let sessionEnabledOverride {
@@ -97,6 +101,7 @@ final class ReaderTranslationCoordinator {
         let active = isActiveForCurrentChapter
         lastActiveState = active
         lastEngineMode = AppSettings.translation.engine.get()
+        lastLocalModel = AppSettings.translation.localModel.get()
         updateBarButtonAppearance()
 
         if !active {
@@ -140,10 +145,13 @@ final class ReaderTranslationCoordinator {
     func handleSettingsChanged() {
         let active = isActiveForCurrentChapter
         let engine = AppSettings.translation.engine.get()
+        let localModel = AppSettings.translation.localModel.get()
         let engineChanged = engine != lastEngineMode
+        let localModelChanged = engine == .localLLM && localModel != lastLocalModel
         let activeChanged = lastActiveState != active
 
         lastEngineMode = engine
+        lastLocalModel = localModel
         lastActiveState = active
         updateBarButtonAppearance()
 
@@ -156,7 +164,7 @@ final class ReaderTranslationCoordinator {
         guard let reader = owner?.reader as? ReaderTranslationReader else { return }
         reader.reapplyComicTranslationAppearance()
         reader.setComicTranslationActive(active)
-        if active && (engineChanged || activeChanged) {
+        if active && (engineChanged || localModelChanged || activeChanged) {
             reader.refreshComicTranslation(force: false)
         }
     }
@@ -192,18 +200,83 @@ final class ReaderTranslationCoordinator {
         #endif
     }
 
-    private func retranslateCurrentPage() {
-        if !isActiveForCurrentChapter {
-            toggleTranslation()
+    func downloadLocalModel(_ model: LocalLLMModel) {
+        localModelDownloadTask?.cancel()
+        showBanner(kind: .downloadingLocalModel(model))
+        localModelDownloadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await LlamaCPPModelManager.shared.download(model)
+                guard !Task.isCancelled else { return }
+                if case .downloadingLocalModel = self.currentBannerKind {
+                    self.dismissBanner()
+                }
+                self.updateBarButtonAppearance()
+                (self.owner?.reader as? ReaderTranslationReader)?.refreshComicTranslation(force: false)
+            } catch is CancellationError {
+                if case .downloadingLocalModel = self.currentBannerKind {
+                    self.dismissBanner()
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.showBanner(kind: .error(error.localizedDescription))
+            }
         }
+    }
+
+    private func ensureActiveForMenuAction() {
+        guard !isActiveForCurrentChapter else { return }
+        let requiresSessionOverride =
+            AppSettings.translation.skipEnglishChapters.get()
+            && ComicSourceLanguage.isEnglishChapter(owner?.currentChapterLanguage)
+        if requiresSessionOverride {
+            sessionEnabledOverride = true
+        } else {
+            sessionEnabledOverride = nil
+            AppSettings.translation.enable.set(true)
+        }
+        lastActiveState = true
+        (owner?.reader as? ReaderTranslationReader)?.setComicTranslationActive(true)
+    }
+
+    private func retranslateCurrentPage() {
+        ensureActiveForMenuAction()
+        updateBarButtonAppearance()
         (owner?.reader as? ReaderTranslationReader)?.refreshComicTranslation(force: true)
     }
 
     private func selectEngine(_ mode: TranslationEngineMode) {
         AppSettings.translation.engine.set(mode)
         lastEngineMode = mode
+        ensureActiveForMenuAction()
         updateBarButtonAppearance()
         (owner?.reader as? ReaderTranslationReader)?.refreshComicTranslation(force: false)
+    }
+
+    private func selectLocalModel(_ model: LocalLLMModel) {
+        AppSettings.translation.localModel.set(model)
+        AppSettings.translation.engine.set(.localLLM)
+        lastLocalModel = model
+        lastEngineMode = .localLLM
+        ensureActiveForMenuAction()
+        updateBarButtonAppearance()
+        (owner?.reader as? ReaderTranslationReader)?.refreshComicTranslation(force: false)
+    }
+
+    private func selectSourceLanguageOverride(_ language: ComicSourceLanguage?) {
+        let chapterKey = owner?.currentChapterIdentifier
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let language {
+                await ComicChapterLanguageLock.shared.setUserOverride(language, for: chapterKey)
+            } else {
+                await ComicChapterLanguageLock.shared.clear(chapterKey: chapterKey)
+            }
+            await ComicTranslationService.shared.clearChapterHistory(for: chapterKey)
+            self.ensureActiveForMenuAction()
+            self.updateBarButtonAppearance()
+            (self.owner?.reader as? ReaderTranslationReader)?.refreshComicTranslation(force: true)
+        }
     }
 
     private func updateBarButtonAppearance() {
@@ -214,7 +287,29 @@ final class ReaderTranslationCoordinator {
     }
 
     private func buildMenu() -> UIMenu {
+        let dynamicElement = UIDeferredMenuElement.uncached { [weak self] completion in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    completion([])
+                    return
+                }
+                let chapterKey = self.owner?.currentChapterIdentifier
+                let lockedLanguage = await ComicChapterLanguageLock.shared.lockedLanguage(for: chapterKey)
+                let overrideLanguage = await ComicChapterLanguageLock.shared.userOverride(for: chapterKey)
+                completion(self.makeMenuChildren(lockedLanguage: lockedLanguage, overrideLanguage: overrideLanguage))
+            }
+        }
+        return UIMenu(title: "", children: [dynamicElement])
+    }
+
+    private func makeMenuChildren(
+        lockedLanguage: ComicSourceLanguage?,
+        overrideLanguage: ComicSourceLanguage?
+    ) -> [UIMenuElement] {
         let currentEngine = AppSettings.translation.engine.get()
+        let currentLocalModel = AppSettings.translation.localModel.get()
+        let modelStates = LlamaCPPModelManager.shared.states
+
         let engineActions = TranslationEngineMode.allCases.map { mode in
             UIAction(
                 title: mode.title,
@@ -227,6 +322,57 @@ final class ReaderTranslationCoordinator {
             title: NSLocalizedString("TRANSLATION_ENGINE"),
             options: .displayInline,
             children: engineActions
+        )
+
+        let localModelActions = LocalLLMModel.allCases.map { model in
+            let subtitle = switch modelStates[model] ?? .notDownloaded {
+                case .downloaded:
+                    NSLocalizedString("TRANSLATION_LOCAL_MODEL_DOWNLOADED")
+                case let .downloading(progress, _, _):
+                    String(
+                        format: NSLocalizedString("TRANSLATION_LOCAL_MODEL_DOWNLOADING_FORMAT"),
+                        Int((progress * 100).rounded())
+                    )
+                case .notDownloaded, .failed:
+                    NSLocalizedString("TRANSLATION_LOCAL_MODEL_NOT_DOWNLOADED")
+            }
+            let action = UIAction(
+                title: model.displayName,
+                subtitle: subtitle,
+                state: (currentEngine == .localLLM && currentLocalModel == model) ? .on : .off
+            ) { [weak self] _ in
+                self?.selectLocalModel(model)
+            }
+            return action
+        }
+        let localModelMenu = UIMenu(
+            title: NSLocalizedString("TRANSLATION_LOCAL_MODEL"),
+            image: UIImage(systemName: "cpu"),
+            children: localModelActions
+        )
+
+        let autoSubtitle = (overrideLanguage == nil ? lockedLanguage : nil).map {
+            String(format: NSLocalizedString("TRANSLATION_LANGUAGE_DETECTED_FORMAT"), $0.displayName)
+        }
+        let autoLanguageAction = UIAction(
+            title: NSLocalizedString("TRANSLATION_LANGUAGE_AUTO"),
+            subtitle: autoSubtitle,
+            state: overrideLanguage == nil ? .on : .off
+        ) { [weak self] _ in
+            self?.selectSourceLanguageOverride(nil)
+        }
+        let explicitLanguageActions = ComicSourceLanguage.allCases.map { language in
+            UIAction(
+                title: language.displayName,
+                state: overrideLanguage == language ? .on : .off
+            ) { [weak self] _ in
+                self?.selectSourceLanguageOverride(language)
+            }
+        }
+        let sourceLanguageMenu = UIMenu(
+            title: NSLocalizedString("TRANSLATION_SOURCE_LANGUAGE"),
+            image: UIImage(systemName: "globe"),
+            children: [autoLanguageAction] + explicitLanguageActions
         )
 
         let retranslateAction = UIAction(
@@ -253,7 +399,7 @@ final class ReaderTranslationCoordinator {
             children: [retranslateAction, downloadPacksMenu]
         )
 
-        return UIMenu(title: "", children: [engineMenu, actionsMenu])
+        return [engineMenu, localModelMenu, sourceLanguageMenu, actionsMenu]
     }
 
     private func handlePageTranslationState(_ state: PageTranslationState) {
@@ -271,15 +417,21 @@ final class ReaderTranslationCoordinator {
             case let .needsLanguagePack(language):
                 guard isActiveForCurrentChapter else { return }
                 showBanner(kind: .needsLanguagePack(language))
+            case let .needsLocalModel(model):
+                guard isActiveForCurrentChapter else { return }
+                if case let .downloadingLocalModel(activeModel) = currentBannerKind, activeModel == model {
+                    return
+                }
+                showBanner(kind: .needsLocalModel(model))
             case let .failed(message):
                 guard isActiveForCurrentChapter else { return }
                 showBanner(kind: .error(message))
             case .translated, .idle:
                 if let currentBannerKind {
                     switch currentBannerKind {
-                        case .translating, .needsLanguagePack:
+                        case .translating, .needsLanguagePack, .needsLocalModel:
                             dismissBanner()
-                        case .error:
+                        case .downloadingLocalModel, .error:
                             break
                     }
                 }
@@ -307,10 +459,13 @@ final class ReaderTranslationCoordinator {
             banner.trailingAnchor.constraint(lessThanOrEqualTo: owner.view.safeAreaLayoutGuide.trailingAnchor, constant: -16)
         ]
 
-        if case .needsLanguagePack = kind {
-            let preferredWidth = banner.widthAnchor.constraint(equalToConstant: 480)
-            preferredWidth.priority = .defaultHigh
-            constraints.append(preferredWidth)
+        switch kind {
+            case .needsLanguagePack, .needsLocalModel:
+                let preferredWidth = banner.widthAnchor.constraint(equalToConstant: 480)
+                preferredWidth.priority = .defaultHigh
+                constraints.append(preferredWidth)
+            case .translating, .downloadingLocalModel, .error:
+                break
         }
 
         NSLayoutConstraint.activate(constraints)
@@ -333,8 +488,11 @@ final class ReaderTranslationCoordinator {
             scheduleBannerAutoDismiss()
         }
     }
+}
 
-    private func makeBannerView(for kind: BannerKind) -> BannerControl {
+@available(iOS 18.0, *)
+private extension ReaderTranslationCoordinator {
+    func makeBannerView(for kind: BannerKind) -> BannerControl {
         let banner = BannerControl()
         banner.translatesAutoresizingMaskIntoConstraints = false
         banner.layer.shadowColor = UIColor.black.cgColor
@@ -343,8 +501,8 @@ final class ReaderTranslationCoordinator {
         banner.layer.shadowOffset = CGSize(width: 0, height: 4)
 
         let cornerRadius: CGFloat = switch kind {
-            case .translating: 15
-            case .needsLanguagePack: 16
+            case .translating, .downloadingLocalModel: 15
+            case .needsLanguagePack, .needsLocalModel: 16
             case .error: 18
         }
 
@@ -380,84 +538,62 @@ final class ReaderTranslationCoordinator {
 
         switch kind {
             case .translating:
-                banner.isUserInteractionEnabled = false
+                configureSpinnerCapsule(
+                    banner: banner,
+                    blurView: blurView,
+                    stackView: stackView,
+                    text: "\(NSLocalizedString("TRANSLATION_TRANSLATING"))…"
+                )
+
+            case let .downloadingLocalModel(model):
                 banner.capsuleBlurView = blurView
-                stackView.isUserInteractionEnabled = false
-                stackView.layoutMargins = UIEdgeInsets(top: 5, left: 10, bottom: 5, right: 12)
-                stackView.spacing = 4
+                stackView.layoutMargins = UIEdgeInsets(top: 6, left: 12, bottom: 6, right: 8)
+                stackView.spacing = 6
 
                 let spinner = UIActivityIndicatorView(style: .medium)
                 spinner.color = .label
                 spinner.transform = CGAffineTransform(scaleX: 0.75, y: 0.75)
-                spinner.isUserInteractionEnabled = false
                 spinner.setContentHuggingPriority(.required, for: .horizontal)
                 spinner.setContentCompressionResistancePriority(.required, for: .horizontal)
                 spinner.startAnimating()
 
                 let messageLabel = UILabel()
-                messageLabel.text = "\(NSLocalizedString("TRANSLATION_TRANSLATING"))…"
+                messageLabel.text = String(
+                    format: NSLocalizedString("TRANSLATION_LOCAL_MODEL_DOWNLOADING_BANNER_FORMAT"),
+                    model.displayName
+                )
                 messageLabel.font = .systemFont(ofSize: 12, weight: .semibold)
                 messageLabel.textColor = .label
-                messageLabel.isUserInteractionEnabled = false
-                messageLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-                stackView.addArrangedSubview(spinner)
-                stackView.addArrangedSubview(messageLabel)
-
-            case let .needsLanguagePack(language):
-                stackView.layoutMargins = UIEdgeInsets(top: 10, left: 14, bottom: 10, right: 10)
-
-                let iconView = UIImageView(image: UIImage(systemName: "arrow.down.circle.fill"))
-                iconView.tintColor = owner?.view.tintColor ?? .systemBlue
-                iconView.contentMode = .scaleAspectFit
-                iconView.setContentHuggingPriority(.required, for: .horizontal)
-                iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-                let messageLabel = UILabel()
-                messageLabel.text = String(
-                    format: NSLocalizedString("TRANSLATION_PACK_REQUIRED_BANNER_FORMAT"),
-                    language.displayName
-                )
-                messageLabel.font = .systemFont(ofSize: 13, weight: .medium)
-                messageLabel.textColor = .label
-                messageLabel.numberOfLines = 2
                 messageLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-                var downloadConfig = UIButton.Configuration.filled()
-                downloadConfig.cornerStyle = .capsule
-                downloadConfig.buttonSize = .small
-                downloadConfig.title = NSLocalizedString("TRANSLATION_DOWNLOAD_BUTTON")
-                let downloadButton = UIButton(
-                    configuration: downloadConfig,
-                    primaryAction: UIAction { [weak self] _ in
-                        self?.downloadLanguagePack(for: language)
-                    }
-                )
-                downloadButton.setContentHuggingPriority(.required, for: .horizontal)
-                downloadButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-                let closeImage = UIImage(
-                    systemName: "xmark",
-                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
-                )
-                var closeConfig = UIButton.Configuration.plain()
-                closeConfig.image = closeImage
-                closeConfig.baseForegroundColor = .secondaryLabel
-                closeConfig.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6)
-                let closeButton = UIButton(
-                    configuration: closeConfig,
-                    primaryAction: UIAction { [weak self] _ in
-                        self?.dismissBanner()
-                    }
-                )
-                closeButton.accessibilityLabel = NSLocalizedString("CANCEL")
-                closeButton.setContentHuggingPriority(.required, for: .horizontal)
-                closeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-                stackView.addArrangedSubview(iconView)
+                let closeButton = makeCloseButton { [weak self] in
+                    self?.dismissBanner()
+                }
+                stackView.addArrangedSubview(spinner)
                 stackView.addArrangedSubview(messageLabel)
-                stackView.addArrangedSubview(downloadButton)
                 stackView.addArrangedSubview(closeButton)
+
+            case let .needsLanguagePack(language):
+                configureDownloadPrompt(
+                    stackView: stackView,
+                    message: String(
+                        format: NSLocalizedString("TRANSLATION_PACK_REQUIRED_BANNER_FORMAT"),
+                        language.displayName
+                    )
+                ) { [weak self] in
+                    self?.downloadLanguagePack(for: language)
+                }
+
+            case let .needsLocalModel(model):
+                configureDownloadPrompt(
+                    stackView: stackView,
+                    message: String(
+                        format: NSLocalizedString("TRANSLATION_LOCAL_MODEL_REQUIRED_BANNER_FORMAT"),
+                        model.displayName
+                    )
+                ) { [weak self] in
+                    self?.downloadLocalModel(model)
+                }
 
             case let .error(message):
                 stackView.layoutMargins = UIEdgeInsets(top: 9, left: 14, bottom: 9, right: 14)
@@ -484,11 +620,106 @@ final class ReaderTranslationCoordinator {
         return banner
     }
 
-    @objc private func handleErrorBannerTap() {
+    func configureSpinnerCapsule(
+        banner: BannerControl,
+        blurView: UIVisualEffectView,
+        stackView: UIStackView,
+        text: String
+    ) {
+        banner.isUserInteractionEnabled = false
+        banner.capsuleBlurView = blurView
+        stackView.isUserInteractionEnabled = false
+        stackView.layoutMargins = UIEdgeInsets(top: 5, left: 10, bottom: 5, right: 12)
+        stackView.spacing = 4
+
+        let spinner = UIActivityIndicatorView(style: .medium)
+        spinner.color = .label
+        spinner.transform = CGAffineTransform(scaleX: 0.75, y: 0.75)
+        spinner.isUserInteractionEnabled = false
+        spinner.setContentHuggingPriority(.required, for: .horizontal)
+        spinner.setContentCompressionResistancePriority(.required, for: .horizontal)
+        spinner.startAnimating()
+
+        let messageLabel = UILabel()
+        messageLabel.text = text
+        messageLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        messageLabel.textColor = .label
+        messageLabel.isUserInteractionEnabled = false
+        messageLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        stackView.addArrangedSubview(spinner)
+        stackView.addArrangedSubview(messageLabel)
+    }
+
+    func configureDownloadPrompt(
+        stackView: UIStackView,
+        message: String,
+        onDownload: @escaping () -> Void
+    ) {
+        stackView.layoutMargins = UIEdgeInsets(top: 10, left: 14, bottom: 10, right: 10)
+
+        let iconView = UIImageView(image: UIImage(systemName: "arrow.down.circle.fill"))
+        iconView.tintColor = owner?.view.tintColor ?? .systemBlue
+        iconView.contentMode = .scaleAspectFit
+        iconView.setContentHuggingPriority(.required, for: .horizontal)
+        iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let messageLabel = UILabel()
+        messageLabel.text = message
+        messageLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        messageLabel.textColor = .label
+        messageLabel.numberOfLines = 2
+        messageLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        var downloadConfig = UIButton.Configuration.filled()
+        downloadConfig.cornerStyle = .capsule
+        downloadConfig.buttonSize = .small
+        downloadConfig.title = NSLocalizedString("TRANSLATION_DOWNLOAD_BUTTON")
+        let downloadButton = UIButton(
+            configuration: downloadConfig,
+            primaryAction: UIAction { _ in
+                onDownload()
+            }
+        )
+        downloadButton.setContentHuggingPriority(.required, for: .horizontal)
+        downloadButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let closeButton = makeCloseButton { [weak self] in
+            self?.dismissBanner()
+        }
+
+        stackView.addArrangedSubview(iconView)
+        stackView.addArrangedSubview(messageLabel)
+        stackView.addArrangedSubview(downloadButton)
+        stackView.addArrangedSubview(closeButton)
+    }
+
+    func makeCloseButton(onClose: @escaping () -> Void) -> UIButton {
+        let closeImage = UIImage(
+            systemName: "xmark",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        )
+        var closeConfig = UIButton.Configuration.plain()
+        closeConfig.image = closeImage
+        closeConfig.baseForegroundColor = .secondaryLabel
+        closeConfig.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6)
+        let closeButton = UIButton(
+            configuration: closeConfig,
+            primaryAction: UIAction { _ in
+                onClose()
+            }
+        )
+        closeButton.accessibilityLabel = NSLocalizedString("CANCEL")
+        closeButton.setContentHuggingPriority(.required, for: .horizontal)
+        closeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return closeButton
+    }
+
+    @objc func handleErrorBannerTap() {
         dismissBanner()
     }
 
-    private func scheduleBannerAutoDismiss() {
+    func scheduleBannerAutoDismiss() {
         bannerDismissTask?.cancel()
         bannerDismissTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
@@ -497,7 +728,7 @@ final class ReaderTranslationCoordinator {
         }
     }
 
-    private func dismissBanner(animated: Bool = true) {
+    func dismissBanner(animated: Bool = true) {
         bannerDismissTask?.cancel()
         bannerDismissTask = nil
         currentBannerKind = nil

@@ -877,6 +877,15 @@ extension Settings {
                     ))
                 ),
                 .init(
+                    key: AppSettings.translation.localModel.key,
+                    title: NSLocalizedString("TRANSLATION_LOCAL_MODEL"),
+                    notification: Notification.Name.translationSettingsChanged.rawValue,
+                    value: .select(.init(
+                        values: LocalLLMModel.allCases.map(\.rawValue),
+                        titles: LocalLLMModel.allCases.map(\.displayName)
+                    ))
+                ),
+                .init(
                     key: AppSettings.translation.skipEnglishChapters.key,
                     title: NSLocalizedString("TRANSLATION_SKIP_ENGLISH"),
                     notification: Notification.Name.translationSettingsChanged.rawValue,

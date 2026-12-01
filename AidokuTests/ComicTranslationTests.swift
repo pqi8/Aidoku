@@ -747,8 +747,8 @@ import UIKit
         #expect(afterClearStats.totalBytes == 0)
     }
 
-    @Test("makeCacheKey defaults to v3 auto-detected source language")
-    func cacheKeyDefaultsToAutoV3() {
+    @Test("makeCacheKey defaults to v4 auto-detected source language")
+    func cacheKeyDefaultsToAutoV4() {
         let defaultKey = ComicTranslationCache.makeCacheKey(
             pageIdentifier: "series/ch1/p1",
             engineId: "mock-engine"
@@ -764,12 +764,12 @@ import UIKit
             engineId: "mock-engine",
             sourceLanguage: "ko"
         )
-        let expectedV3Digest = SHA256.hash(data: Data("v3|auto|en|mock-engine|series/ch1/p1".utf8))
+        let expectedV4Digest = SHA256.hash(data: Data("v4|auto|en|mock-engine|series/ch1/p1".utf8))
             .map { String(format: "%02x", $0) }
             .joined()
 
         #expect(defaultKey == explicitAutoKey)
-        #expect(defaultKey == expectedV3Digest)
+        #expect(defaultKey == expectedV4Digest)
         #expect(defaultKey != explicitKoreanKey)
     }
 }
@@ -1021,5 +1021,296 @@ private struct MockTranslationEngine: ComicTranslationEngine {
             )
         }
         #expect(await uncalledFallback.recorder.callCount == 0)
+    }
+}
+
+@Suite struct OCRCleanupLanguageLockAndLocalLLMTests {
+    private func makeBitmapImage(
+        width: Int = 200,
+        height: Int = 200,
+        draw: (CGContext) -> Void
+    ) throws -> CGImage {
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let context = try #require(
+            CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: bitmapInfo
+            )
+        )
+        draw(context)
+        return try #require(context.makeImage())
+    }
+
+    private func makeTextPageImage(
+        text: String,
+        size: CGSize = CGSize(width: 900, height: 300),
+        fontSize: CGFloat = 46,
+        origin: CGPoint = CGPoint(x: 80, y: 110)
+    ) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.image { rendererContext in
+            UIColor.white.setFill()
+            rendererContext.fill(CGRect(origin: .zero, size: size))
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: fontSize, weight: .bold),
+                .foregroundColor: UIColor.black
+            ]
+            NSString(string: text).draw(at: origin, withAttributes: attributes)
+        }
+    }
+
+    @Test("Cleans Spanish hyphenated line wraps, spacing artifacts, and all-caps lettering")
+    func spanishCleanupAndSentenceCasing() {
+        #expect(
+            ComicLanguageDetector.normalizeBubbleText("INCRE-\nÍBLE", usesSpaces: true) == "INCREÍBLE"
+        )
+        #expect(
+            ComicLanguageDetector.normalizeBubbleText("CON-\n MIGO", usesSpaces: true) == "CONMIGO"
+        )
+        #expect(
+            ComicLanguageDetector.normalizeBubbleText("ex-novio", usesSpaces: true) == "ex-novio"
+        )
+        #expect(
+            ComicLanguageDetector.normalizeBubbleText("¿ QUÉ ? . . .", usesSpaces: true) == "¿QUÉ?..."
+        )
+        #expect(
+            ComicLanguageDetector.normalizeBubbleText("¡ HOLA !", usesSpaces: true) == "¡HOLA!"
+        )
+
+        let upper = "¡FUE MEJOR QUE CONMIGO!"
+        #expect(
+            ComicLanguageDetector.normalizeForTranslation(upper, language: .spanish)
+                == "¡Fue mejor que conmigo!"
+        )
+
+        let mixed = "Fue mejor que conmigo en Madrid."
+        #expect(
+            ComicLanguageDetector.normalizeForTranslation(mixed, language: .spanish) == mixed
+        )
+
+        #expect(
+            ComicLanguageDetector.normalizeForTranslation("안녕하세요", language: .korean) == "안녕하세요"
+        )
+    }
+
+    @Test("Keeps separate speech bubbles divided by dark border apart while merging inside single bubble")
+    func borderAwareBubbleSeparation() throws {
+        let cgImage = try makeBitmapImage(width: 200, height: 200) { context in
+            // White background representing bright bubble interiors.
+            context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: 200, height: 200))
+            // Draw a dark horizontal bubble border across CG y = 96..104 (top-left y ~ 96..104).
+            context.setFillColor(red: 0.05, green: 0.05, blue: 0.05, alpha: 1)
+            context.fill(CGRect(x: 10, y: 96, width: 180, height: 8))
+        }
+
+        let topBubbleLine1 = OCRLineObservation(
+            text: "Primera línea",
+            normalizedRect: NormalizedRect(x: 0.2, y: 0.25, width: 0.6, height: 0.08),
+            confidence: 0.96
+        )
+        let topBubbleLine2 = OCRLineObservation(
+            text: "segunda línea",
+            normalizedRect: NormalizedRect(x: 0.2, y: 0.36, width: 0.6, height: 0.08),
+            confidence: 0.95
+        )
+        let bottomBubbleLine = OCRLineObservation(
+            text: "Otro globo",
+            normalizedRect: NormalizedRect(x: 0.2, y: 0.56, width: 0.6, height: 0.08),
+            confidence: 0.96
+        )
+
+        let clustered = ComicBubbleClusterer.clusterAllLines(
+            [topBubbleLine1, topBubbleLine2, bottomBubbleLine],
+            imageSize: CGSize(width: 200, height: 200),
+            readingRightToLeft: false,
+            image: cgImage
+        )
+        #expect(clustered.count == 2)
+        #expect(clustered.first?.text == "Primera línea segunda línea")
+        #expect(clustered.last?.text == "Otro globo")
+    }
+
+    @Test("Chapter language lock waits for confident dialogue, helps short follow-up bubbles, and honors overrides")
+    func chapterLanguageLockLifecycle() async {
+        let lock = ComicChapterLanguageLock(maxEntries: 4)
+        let chapterKey = "src|es-ch-1"
+
+        let lowEvidence = [
+            OCRTextBubble(
+                id: 0,
+                text: "MIRA",
+                normalizedRect: NormalizedRect(x: 0.1, y: 0.1, width: 0.2, height: 0.1),
+                backgroundColor: .white,
+                textColor: .black,
+                isArtworkBackdrop: false,
+                sourceLanguage: .spanish
+            )
+        ]
+        await lock.recordDetection(chapterKey: chapterKey, detectedLanguage: .spanish, bubbles: lowEvidence)
+        #expect(await lock.lockedLanguage(for: chapterKey) == nil)
+
+        let confidentDialogue = [
+            OCRTextBubble(
+                id: 0,
+                text: "¡Fue mejor que conmigo!",
+                normalizedRect: NormalizedRect(x: 0.1, y: 0.1, width: 0.5, height: 0.1),
+                backgroundColor: .white,
+                textColor: .black,
+                isArtworkBackdrop: false,
+                sourceLanguage: .spanish
+            )
+        ]
+        await lock.recordDetection(chapterKey: chapterKey, detectedLanguage: .spanish, bubbles: confidentDialogue)
+        #expect(await lock.lockedLanguage(for: chapterKey) == .spanish)
+
+        let hint = await lock.effectiveLanguageHint(for: chapterKey, explicitChapterLanguage: nil)
+        #expect(hint == "es")
+
+        let shortPageDetection = ComicLanguageDetector.detectBubbleLanguages(
+            bubbles: ["MIRA", "BIEN"],
+            chapterLanguageHint: hint
+        )
+        #expect(shortPageDetection.dominant == .spanish)
+        #expect(shortPageDetection.perBubble.count == 2)
+
+        await lock.setUserOverride(.korean, for: chapterKey)
+        #expect(await lock.hasOverride(for: chapterKey))
+        #expect(await lock.userOverride(for: chapterKey) == .korean)
+        #expect(await lock.effectiveLanguageHint(for: chapterKey, explicitChapterLanguage: "es") == "ko")
+
+        await lock.clear(chapterKey: chapterKey)
+        #expect(await lock.lockedLanguage(for: chapterKey) == nil)
+        #expect(await lock.userOverride(for: chapterKey) == nil)
+    }
+
+    @Test("LlamaCPPTranslationEngine strips think tags and parses numbered or JSON batch outputs")
+    func llamaEngineResponseParsing() {
+        let tagged = """
+        <think>
+        Thinking about nuance...
+        </think>
+        "1. Wait a second!"
+        2. Don't look back.
+        [|endofturn|]
+        """
+        let stripped = LlamaCPPTranslationEngine.stripReasoningTags(tagged)
+        #expect(!stripped.contains("Thinking about nuance"))
+        #expect(!stripped.contains("[|endofturn|]"))
+
+        let numbered = """
+        <think>reasoning</think>
+        1. Wait a second!
+        2) Don't look back.
+        [3] Let's go!
+        """
+        let parsedNumbered = LlamaCPPTranslationEngine.parseBatchResponse(numbered, expectedCount: 3)
+        #expect(parsedNumbered == ["Wait a second!", "Don't look back.", "Let's go!"])
+
+        let json = """
+        <think>drafting</think>
+        ["First line", "Second line"]
+        """
+        #expect(LlamaCPPTranslationEngine.parseBatchResponse(json, expectedCount: 2) == ["First line", "Second line"])
+        #expect(LlamaCPPTranslationEngine.parseBatchResponse("1. Only one line", expectedCount: 2) == nil)
+    }
+
+    @Test("ComicTranslationService propagates cross-page context, normalizes ALL-CAPS Spanish, and routes .localLLM")
+    func crossPageContextAndLocalLLMRouting() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ComicTranslationContextRouting-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        actor ContextRecorder {
+            private(set) var receivedContexts: [PageTranslationContext] = []
+            private(set) var receivedTexts: [[String]] = []
+
+            func record(texts: [String], context: PageTranslationContext) {
+                receivedTexts.append(texts)
+                receivedContexts.append(context)
+            }
+        }
+
+        struct ContextRecordingEngine: ComicTranslationEngine {
+            let id = "mock-context-engine"
+            let displayName = "Context Engine"
+            let recorder = ContextRecorder()
+
+            func translate(
+                bubbles: [OCRTextBubble],
+                sourceLanguage _: Locale.Language,
+                targetLanguage _: Locale.Language,
+                context: PageTranslationContext
+            ) async throws -> [String] {
+                await recorder.record(texts: bubbles.map(\.text), context: context)
+                return bubbles.enumerated().map { index, bubble in
+                    "Line \(index + 1): \(bubble.text)"
+                }
+            }
+        }
+
+        let cache = ComicTranslationCache(directoryURL: tempDir)
+        let lock = ComicChapterLanguageLock()
+        let recordingEngine = ContextRecordingEngine()
+        let service = ComicTranslationService(cache: cache, languageLock: lock) { _ in
+            (recordingEngine, nil)
+        }
+
+        let page1 = makeTextPageImage(text: "¡FUE MEJOR QUE CONMIGO!")
+        let page1Result = try await service.translatePage(
+            image: page1,
+            context: PageTranslationContext(
+                pageIdentifier: "src|ch42|0|p0",
+                chapterIdentifier: "src|ch42"
+            ),
+            mode: .automatic
+        )
+        #expect(!page1Result.bubbles.isEmpty)
+
+        let page2 = makeTextPageImage(text: "¿Qué está pasando aquí?")
+        _ = try await service.translatePage(
+            image: page2,
+            context: PageTranslationContext(
+                pageIdentifier: "src|ch42|1|p1",
+                chapterIdentifier: "src|ch42"
+            ),
+            mode: .automatic
+        )
+
+        let recordedContexts = await recordingEngine.recorder.receivedContexts
+        let recordedTexts = await recordingEngine.recorder.receivedTexts
+        #expect(recordedContexts.count == 2)
+        #expect(recordedContexts.first?.previousBubbles.isEmpty == true)
+        #expect(recordedContexts.last?.previousBubbles.isEmpty == false)
+        #expect(recordedTexts.first?.contains("¡Fue mejor que conmigo!") == true)
+
+        let defaultService = ComicTranslationService(cache: cache, languageLock: ComicChapterLanguageLock())
+        let activeModel = AppSettings.translation.localModel.get()
+        let expectedLocalKey = ComicTranslationCache.makeCacheKey(
+            pageIdentifier: "src|ch42|0|p0",
+            engineId: activeModel.engineId
+        )
+        #expect(defaultService.cacheKey(for: "src|ch42|0|p0", mode: .localLLM) == expectedLocalKey)
+
+        if !LlamaCPPModelManager.shared.isDownloaded(activeModel) {
+            await #expect(throws: ComicTranslationError.self) {
+                _ = try await defaultService.translatePage(
+                    image: page1,
+                    context: PageTranslationContext(
+                        pageIdentifier: "src|ch42|9|p9",
+                        chapterIdentifier: "src|ch42"
+                    ),
+                    mode: .localLLM
+                )
+            }
+        }
     }
 }

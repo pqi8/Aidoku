@@ -14,9 +14,12 @@ import Translation
 struct TranslationSettingsDetailView: View {
     @Environment(\.scenePhase) private var scenePhase
 
+    @ObservedObject private var localModelManager = LlamaCPPModelManager.shared
+
     @State private var llmStatus: ComicTranslationCapabilities.LLMAvailability = .unavailableOS
     @State private var packStatuses: [ComicSourceLanguage: ComicTranslationCapabilities.PackStatus] = [:]
     @State private var cacheStats: (pageCount: Int, totalBytes: Int) = (0, 0)
+    @State private var selectedLocalModel = AppSettings.translation.localModel.get()
     @State private var isClearingCache = false
     @State private var downloadingLanguage: ComicSourceLanguage?
     @State private var downloadError: String?
@@ -28,6 +31,7 @@ struct TranslationSettingsDetailView: View {
     var body: some View {
         List {
             statusSection
+            localModelsSection
             offlinePacksSection
             cacheSection
         }
@@ -49,6 +53,21 @@ struct TranslationSettingsDetailView: View {
                 await refreshCacheStats()
             }
         }
+        .onReceive(
+            NotificationCenter.default.publisher(for: .translationSettingsChanged)
+                .receive(on: DispatchQueue.main)
+        ) { _ in
+            selectedLocalModel = AppSettings.translation.localModel.get()
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+                .receive(on: DispatchQueue.main)
+        ) { _ in
+            let current = AppSettings.translation.localModel.get()
+            if selectedLocalModel != current {
+                selectedLocalModel = current
+            }
+        }
     }
 
     private var statusSection: some View {
@@ -62,6 +81,114 @@ struct TranslationSettingsDetailView: View {
         } header: {
             Text(NSLocalizedString("TRANSLATION_ENGINE_STATUS"))
         }
+    }
+
+    private var localModelsSection: some View {
+        Section {
+            ForEach(LocalLLMModel.allCases) { model in
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.displayName)
+                        Text(model.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    localModelTrailingView(for: model)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+        } header: {
+            Text(NSLocalizedString("TRANSLATION_LOCAL_MODELS", comment: "Local Models (EXAONE / GGUF)"))
+        } footer: {
+            if let localModelErrorText {
+                Text(localModelErrorText)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func localModelTrailingView(for model: LocalLLMModel) -> some View {
+        switch localModelManager.states[model] ?? .notDownloaded {
+            case .notDownloaded:
+                Button(NSLocalizedString("TRANSLATION_DOWNLOAD_BUTTON")) {
+                    localModelManager.startDownload(model)
+                }
+                .buttonStyle(.borderless)
+            case let .downloading(progress, downloadedBytes, totalBytes):
+                HStack(spacing: 8) {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        ProgressView(value: progress)
+                            .frame(width: 70)
+                        Text(downloadProgressLabel(downloadedBytes: downloadedBytes, totalBytes: totalBytes))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Button {
+                        localModelManager.cancelDownload(model)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(NSLocalizedString("CANCEL"))
+                }
+            case let .downloaded(diskBytes):
+                HStack(spacing: 8) {
+                    Text(ByteCountFormatter.string(fromByteCount: diskBytes, countStyle: .file))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if selectedLocalModel == model {
+                        Button {
+                            selectLocalModel(model)
+                        } label: {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.tint)
+                        }
+                        .buttonStyle(.borderless)
+                    } else {
+                        Button(NSLocalizedString("TRANSLATION_USE_MODEL", comment: "Use")) {
+                            selectLocalModel(model)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    Button(role: .destructive) {
+                        localModelManager.delete(model)
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(NSLocalizedString("DELETE"))
+                }
+            case .failed:
+                Button(NSLocalizedString("RETRY")) {
+                    localModelManager.startDownload(model)
+                }
+                .buttonStyle(.borderless)
+        }
+    }
+
+    private var localModelErrorText: String? {
+        let messages = LocalLLMModel.allCases.compactMap { model -> String? in
+            guard case let .failed(error) = localModelManager.states[model] else { return nil }
+            return "\(model.displayName): \(error)"
+        }
+        return messages.isEmpty ? nil : messages.joined(separator: "\n")
+    }
+
+    private func downloadProgressLabel(downloadedBytes: Int64, totalBytes: Int64) -> String {
+        let downloaded = ByteCountFormatter.string(fromByteCount: downloadedBytes, countStyle: .file)
+        let total = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+        return "\(downloaded) / \(total)"
+    }
+
+    private func selectLocalModel(_ model: LocalLLMModel) {
+        AppSettings.translation.localModel.set(model)
+        AppSettings.translation.engine.set(.localLLM)
+        selectedLocalModel = model
+        NotificationCenter.default.post(name: .translationSettingsChanged, object: nil)
     }
 
     private var offlinePacksSection: some View {
@@ -214,6 +341,8 @@ struct TranslationSettingsDetailView: View {
 
     @MainActor
     private func refreshStatus() async {
+        localModelManager.refreshStatesFromDisk()
+        selectedLocalModel = AppSettings.translation.localModel.get()
         await withTaskGroup(of: Void.self) { group in
             group.addTask {
                 let status = await ComicTranslationCapabilities.appleIntelligenceStatusAsync()

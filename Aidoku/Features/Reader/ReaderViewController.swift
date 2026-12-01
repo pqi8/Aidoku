@@ -1603,6 +1603,10 @@ extension ReaderViewController {
         chapter.language ?? source?.languages.first
     }
 
+    var currentChapterIdentifier: String {
+        "\(manga.sourceKey)|\(chapter.key)"
+    }
+
     private func updateNavigationBarItems() {
         moreBarButtonItem.isEnabled = chapter.url != nil
         var rightItems = [moreBarButtonItem, settingsBarButtonItem]

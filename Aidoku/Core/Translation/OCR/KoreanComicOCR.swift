@@ -61,6 +61,15 @@ enum KoreanComicOCR {
                 guard let candidate = observation.topCandidates(1).first else { continue }
                 let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { continue }
+                if
+                    candidate.confidence < 0.25
+                    && text.count <= 2
+                    && !ComicLanguageDetector.containsHangul(text)
+                    && !ComicLanguageDetector.containsJapaneseKana(text)
+                    && !ComicLanguageDetector.containsCJKIdeographs(text)
+                {
+                    continue
+                }
 
                 let visionBox = observation.boundingBox.cgRect
                 let touchesInternalTileEdge =
@@ -89,7 +98,8 @@ enum KoreanComicOCR {
         let clustered = ComicBubbleClusterer.clusterAllLines(
             deduplicated,
             imageSize: CGSize(width: cgImage.width, height: cgImage.height),
-            readingRightToLeft: readingRightToLeft
+            readingRightToLeft: readingRightToLeft,
+            image: cgImage
         )
 
         let detection = ComicLanguageDetector.detectBubbleLanguages(
