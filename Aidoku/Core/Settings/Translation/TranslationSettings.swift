@@ -12,7 +12,7 @@ struct TranslationSettings: Sendable {
         [
             enable,
             engine,
-            onlyKoreanChapters,
+            skipEnglishChapters,
             overlayOpacity,
             fontScale,
             overlayPadding,
@@ -27,7 +27,7 @@ struct TranslationSettings: Sendable {
         return nil
     })
     let engine = SettingsKey<TranslationEngineMode>("Translation.engine", default: .automatic)
-    let onlyKoreanChapters = SettingsKey<Bool>("Translation.onlyKoreanChapters", default: false)
+    let skipEnglishChapters = SettingsKey<Bool>("Translation.skipEnglishChapters", default: false)
     let overlayOpacity = SettingsKey<Double>("Translation.overlayOpacity", default: 0.96)
     let fontScale = SettingsKey<Double>("Translation.fontScale", default: 1)
     let overlayPadding = SettingsKey<Double>("Translation.overlayPadding", default: 4)
@@ -37,20 +37,9 @@ struct TranslationSettings: Sendable {
         guard #available(iOS 18.0, *) else { return false }
         let active = sessionOverride ?? enable.get()
         guard active else { return false }
-        if onlyKoreanChapters.get() {
-            return Self.isKoreanLanguage(language)
-        }
-        return true
-    }
-
-    static func isKoreanLanguage(_ language: String?) -> Bool {
-        guard let normalized = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !normalized.isEmpty else {
+        if sessionOverride == nil, skipEnglishChapters.get(), ComicSourceLanguage.isEnglishChapter(language) {
             return false
         }
-        return normalized == "ko"
-            || normalized.hasPrefix("ko-")
-            || normalized.hasPrefix("ko_")
-            || normalized == "kor"
-            || normalized == "korean"
+        return true
     }
 }

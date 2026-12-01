@@ -37,7 +37,11 @@ actor ComicTranslationService {
 
     nonisolated func cacheKey(for pageIdentifier: String, mode: TranslationEngineMode) -> String {
         let (primary, _) = resolveEngines(for: mode)
-        return ComicTranslationCache.makeCacheKey(pageIdentifier: pageIdentifier, engineId: primary.id)
+        return ComicTranslationCache.makeCacheKey(
+            pageIdentifier: pageIdentifier,
+            engineId: primary.id,
+            sourceLanguage: "auto"
+        )
     }
 
     func translatePage(
@@ -51,24 +55,26 @@ actor ComicTranslationService {
         let (primary, fallback) = resolveEngines(for: mode)
         let primaryKey = ComicTranslationCache.makeCacheKey(
             pageIdentifier: context.pageIdentifier,
-            engineId: primary.id
+            engineId: primary.id,
+            sourceLanguage: "auto"
         )
 
         if !forceRefresh, let cached = await cache.result(forKey: primaryKey) {
             return cached
         }
 
-        let ocrBubbles = try await KoreanComicOCR.extractBubbles(
+        let extracted = try await KoreanComicOCR.extractPage(
             from: image,
+            chapterLanguageHint: context.chapterLanguage,
             readingRightToLeft: context.readingRightToLeft
         )
         try Task.checkCancellation()
 
-        if ocrBubbles.isEmpty {
+        guard !extracted.bubbles.isEmpty, let detectedLanguage = extracted.detectedLanguage else {
             let emptyResult = PageTranslationResult(
                 cacheKey: primaryKey,
                 engineId: primary.id,
-                sourceLanguage: "ko",
+                sourceLanguage: extracted.detectedLanguage?.rawValue ?? "none",
                 targetLanguage: "en",
                 bubbles: [],
                 createdAt: Date()
@@ -78,7 +84,8 @@ actor ComicTranslationService {
         }
 
         let (usedEngineId, translatedBubbles) = try await translateBubbles(
-            ocrBubbles,
+            extracted.bubbles,
+            sourceLanguage: detectedLanguage,
             context: context,
             primary: primary,
             fallback: fallback
@@ -88,7 +95,7 @@ actor ComicTranslationService {
         let result = PageTranslationResult(
             cacheKey: primaryKey,
             engineId: usedEngineId,
-            sourceLanguage: "ko",
+            sourceLanguage: detectedLanguage.rawValue,
             targetLanguage: "en",
             bubbles: translatedBubbles,
             createdAt: Date()
@@ -99,6 +106,7 @@ actor ComicTranslationService {
 
     func translateBubbles(
         _ bubbles: [OCRTextBubble],
+        sourceLanguage: ComicSourceLanguage = .korean,
         context: PageTranslationContext,
         primary: any ComicTranslationEngine,
         fallback: (any ComicTranslationEngine)?
@@ -106,7 +114,7 @@ actor ComicTranslationService {
         try Task.checkCancellation()
         guard !bubbles.isEmpty else { return (primary.id, []) }
 
-        let sourceLanguage = Locale.Language(identifier: "ko")
+        let sourceLocaleLanguage = sourceLanguage.localeLanguage
         let targetLanguage = Locale.Language(identifier: "en")
 
         let usedEngineId: String
@@ -115,7 +123,7 @@ actor ComicTranslationService {
         do {
             translatedStrings = try await primary.translate(
                 bubbles: bubbles,
-                sourceLanguage: sourceLanguage,
+                sourceLanguage: sourceLocaleLanguage,
                 targetLanguage: targetLanguage,
                 context: context
             )
@@ -135,7 +143,7 @@ actor ComicTranslationService {
             )
             translatedStrings = try await fallback.translate(
                 bubbles: bubbles,
-                sourceLanguage: sourceLanguage,
+                sourceLanguage: sourceLocaleLanguage,
                 targetLanguage: targetLanguage,
                 context: context
             )
@@ -167,13 +175,15 @@ actor ComicTranslationService {
         let (primary, fallback) = resolveEngines(for: mode)
         let primaryKey = ComicTranslationCache.makeCacheKey(
             pageIdentifier: pageIdentifier,
-            engineId: primary.id
+            engineId: primary.id,
+            sourceLanguage: "auto"
         )
         await cache.remove(forKey: primaryKey)
         if let fallback {
             let fallbackKey = ComicTranslationCache.makeCacheKey(
                 pageIdentifier: pageIdentifier,
-                engineId: fallback.id
+                engineId: fallback.id,
+                sourceLanguage: "auto"
             )
             await cache.remove(forKey: fallbackKey)
         }

@@ -1326,8 +1326,8 @@ extension ReaderPagedViewController: @MainActor ReaderTranslationReader {
 
     private func notifyVisibleTranslationPackStateIfNeeded() {
         for pageVC in visiblePageControllers() {
-            if case .needsLanguagePack = pageVC.pageView?.currentComicTranslationState {
-                comicTranslationStateHandler?(.needsLanguagePack)
+            if case let .needsLanguagePack(language) = pageVC.pageView?.currentComicTranslationState {
+                comicTranslationStateHandler?(.needsLanguagePack(language))
                 break
             }
         }

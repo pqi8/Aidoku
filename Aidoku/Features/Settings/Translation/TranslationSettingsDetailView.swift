@@ -15,10 +15,10 @@ struct TranslationSettingsDetailView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var llmStatus: ComicTranslationCapabilities.LLMAvailability = .unavailableOS
-    @State private var packStatus: ComicTranslationCapabilities.PackStatus?
+    @State private var packStatuses: [ComicSourceLanguage: ComicTranslationCapabilities.PackStatus] = [:]
     @State private var cacheStats: (pageCount: Int, totalBytes: Int) = (0, 0)
     @State private var isClearingCache = false
-    @State private var isDownloadingPack = false
+    @State private var downloadingLanguage: ComicSourceLanguage?
     @State private var downloadError: String?
 
     #if canImport(Translation)
@@ -29,6 +29,7 @@ struct TranslationSettingsDetailView: View {
         withPackDownloadTask(
             List {
                 statusSection
+                offlinePacksSection
                 cacheSection
             }
         )
@@ -59,45 +60,61 @@ struct TranslationSettingsDetailView: View {
                 Text(llmStatusText)
                     .foregroundStyle(.secondary)
             }
-
-            HStack {
-                Text(NSLocalizedString("TRANSLATION_OFFLINE_PACK"))
-                Spacer()
-                if let packStatusText {
-                    Text(packStatusText)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ProgressView()
-                }
-            }
-
-            #if canImport(Translation)
-            if packStatus == .downloadable {
-                Button {
-                    downloadError = nil
-                    downloadConfig = TranslationSession.Configuration(
-                        source: Locale.Language(identifier: "ko"),
-                        target: Locale.Language(identifier: "en")
-                    )
-                } label: {
-                    HStack {
-                        Text(NSLocalizedString("TRANSLATION_DOWNLOAD_PACK"))
-                        if isDownloadingPack {
-                            Spacer()
-                            ProgressView()
-                        }
-                    }
-                }
-                .disabled(isDownloadingPack)
-            }
-            #endif
         } header: {
             Text(NSLocalizedString("TRANSLATION_ENGINE_STATUS"))
+        }
+    }
+
+    private var offlinePacksSection: some View {
+        Section {
+            ForEach(ComicSourceLanguage.allCases, id: \.self) { language in
+                HStack {
+                    Text(language.displayName)
+                    Spacer()
+                    packTrailingView(for: language)
+                }
+            }
+        } header: {
+            Text(NSLocalizedString("TRANSLATION_OFFLINE_PACKS"))
         } footer: {
             if let downloadError {
                 Text(downloadError)
                     .foregroundStyle(.red)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func packTrailingView(for language: ComicSourceLanguage) -> some View {
+        if downloadingLanguage == language {
+            ProgressView()
+        } else if let status = packStatuses[language] {
+            switch status {
+                case .installed:
+                    Text(NSLocalizedString("TRANSLATION_PACK_INSTALLED"))
+                        .foregroundStyle(.secondary)
+                case .downloadable:
+                    #if canImport(Translation)
+                    Button(NSLocalizedString("TRANSLATION_DOWNLOAD_BUTTON")) {
+                        downloadError = nil
+                        downloadingLanguage = language
+                        downloadConfig = TranslationSession.Configuration(
+                            source: language.localeLanguage,
+                            target: Locale.Language(identifier: "en")
+                        )
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(downloadingLanguage != nil)
+                    #else
+                    Text(NSLocalizedString("TRANSLATION_PACK_UNSUPPORTED"))
+                        .foregroundStyle(.secondary)
+                    #endif
+                case .unsupported, .unavailableOS:
+                    Text(NSLocalizedString("TRANSLATION_PACK_UNSUPPORTED"))
+                        .foregroundStyle(.secondary)
+            }
+        } else {
+            ProgressView()
         }
     }
 
@@ -139,7 +156,6 @@ struct TranslationSettingsDetailView: View {
         content
             .translationTask(downloadConfig) { session in
                 await MainActor.run {
-                    isDownloadingPack = true
                     downloadError = nil
                 }
                 do {
@@ -153,7 +169,7 @@ struct TranslationSettingsDetailView: View {
                 }
                 await refreshStatus()
                 await MainActor.run {
-                    isDownloadingPack = false
+                    downloadingLanguage = nil
                     downloadConfig = nil
                 }
             }
@@ -177,18 +193,6 @@ struct TranslationSettingsDetailView: View {
         }
     }
 
-    private var packStatusText: String? {
-        guard let packStatus else { return nil }
-        switch packStatus {
-            case .installed:
-                return NSLocalizedString("TRANSLATION_PACK_INSTALLED")
-            case .downloadable:
-                return NSLocalizedString("TRANSLATION_PACK_NOT_DOWNLOADED")
-            case .unsupported, .unavailableOS:
-                return NSLocalizedString("TRANSLATION_PACK_UNSUPPORTED")
-        }
-    }
-
     @MainActor
     private func refreshAll() async {
         await refreshStatus()
@@ -198,7 +202,7 @@ struct TranslationSettingsDetailView: View {
     @MainActor
     private func refreshStatus() async {
         llmStatus = ComicTranslationCapabilities.appleIntelligenceStatus()
-        packStatus = await ComicTranslationCapabilities.koreanEnglishPackStatus()
+        packStatuses = await ComicTranslationCapabilities.allPackStatuses()
     }
 
     @MainActor

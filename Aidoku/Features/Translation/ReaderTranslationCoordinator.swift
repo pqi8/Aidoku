@@ -14,7 +14,7 @@ import UIKit
 @MainActor
 final class ReaderTranslationCoordinator {
     private enum BannerKind: Equatable {
-        case needsLanguagePack
+        case needsLanguagePack(ComicSourceLanguage)
         case error(String)
     }
 
@@ -103,8 +103,8 @@ final class ReaderTranslationCoordinator {
     func toggleTranslation() {
         let targetActive = !isActiveForCurrentChapter
         let requiresSessionOverride =
-            AppSettings.translation.onlyKoreanChapters.get()
-            && !TranslationSettings.isKoreanLanguage(owner?.currentChapterLanguage)
+            AppSettings.translation.skipEnglishChapters.get()
+            && ComicSourceLanguage.isEnglishChapter(owner?.currentChapterLanguage)
 
         if targetActive && requiresSessionOverride {
             sessionEnabledOverride = true
@@ -155,7 +155,7 @@ final class ReaderTranslationCoordinator {
         reader.refreshComicTranslation(force: false)
     }
 
-    func downloadLanguagePack() {
+    func downloadLanguagePack(for language: ComicSourceLanguage = .korean) {
         dismissBanner()
         #if canImport(Translation)
         languagePackDownloadTask?.cancel()
@@ -163,7 +163,7 @@ final class ReaderTranslationCoordinator {
             guard let self else { return }
             do {
                 try await TranslationSessionBridge.shared.requestLanguagePackDownload(
-                    source: Locale.Language(identifier: "ko"),
+                    source: language.localeLanguage,
                     target: Locale.Language(identifier: "en")
                 )
                 guard !Task.isCancelled else { return }
@@ -222,17 +222,21 @@ final class ReaderTranslationCoordinator {
             self?.retranslateCurrentPage()
         }
 
-        let downloadPackAction = UIAction(
-            title: NSLocalizedString("TRANSLATION_DOWNLOAD_PACK"),
-            image: UIImage(systemName: "arrow.down.circle")
-        ) { [weak self] _ in
-            self?.downloadLanguagePack()
+        let downloadPackActions = ComicSourceLanguage.allCases.map { language in
+            UIAction(title: language.displayName) { [weak self] _ in
+                self?.downloadLanguagePack(for: language)
+            }
         }
+        let downloadPacksMenu = UIMenu(
+            title: NSLocalizedString("TRANSLATION_DOWNLOAD_PACKS"),
+            image: UIImage(systemName: "arrow.down.circle"),
+            children: downloadPackActions
+        )
 
         let actionsMenu = UIMenu(
             title: "",
             options: .displayInline,
-            children: [retranslateAction, downloadPackAction]
+            children: [retranslateAction, downloadPacksMenu]
         )
 
         return UIMenu(title: "", children: [engineMenu, actionsMenu])
@@ -240,9 +244,9 @@ final class ReaderTranslationCoordinator {
 
     private func handlePageTranslationState(_ state: PageTranslationState) {
         switch state {
-            case .needsLanguagePack:
+            case let .needsLanguagePack(language):
                 guard isActiveForCurrentChapter else { return }
-                showBanner(kind: .needsLanguagePack)
+                showBanner(kind: .needsLanguagePack(language))
             case let .failed(message):
                 guard isActiveForCurrentChapter else { return }
                 showBanner(kind: .error(message))
@@ -347,7 +351,7 @@ final class ReaderTranslationCoordinator {
         ])
 
         switch kind {
-            case .needsLanguagePack:
+            case let .needsLanguagePack(language):
                 stackView.layoutMargins = UIEdgeInsets(top: 10, left: 14, bottom: 10, right: 10)
 
                 let iconView = UIImageView(image: UIImage(systemName: "arrow.down.circle.fill"))
@@ -357,7 +361,10 @@ final class ReaderTranslationCoordinator {
                 iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
 
                 let messageLabel = UILabel()
-                messageLabel.text = NSLocalizedString("TRANSLATION_PACK_REQUIRED_BANNER")
+                messageLabel.text = String(
+                    format: NSLocalizedString("TRANSLATION_PACK_REQUIRED_BANNER_FORMAT"),
+                    language.displayName
+                )
                 messageLabel.font = .systemFont(ofSize: 13, weight: .medium)
                 messageLabel.textColor = .label
                 messageLabel.numberOfLines = 2
@@ -370,7 +377,7 @@ final class ReaderTranslationCoordinator {
                 let downloadButton = UIButton(
                     configuration: downloadConfig,
                     primaryAction: UIAction { [weak self] _ in
-                        self?.downloadLanguagePack()
+                        self?.downloadLanguagePack(for: language)
                     }
                 )
                 downloadButton.setContentHuggingPriority(.required, for: .horizontal)

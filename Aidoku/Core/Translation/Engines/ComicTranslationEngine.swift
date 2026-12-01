@@ -44,13 +44,17 @@ struct ComicTranslationCapabilities: Sendable {
         case unavailableOS
     }
 
-    static func koreanEnglishPackStatus() async -> PackStatus {
+    @available(iOS 16.0, *)
+    static func packStatus(
+        for source: ComicSourceLanguage,
+        to target: Locale.Language = Locale.Language(identifier: "en")
+    ) async -> PackStatus {
         #if canImport(Translation)
         if #available(iOS 18.0, *) {
             let availability = LanguageAvailability()
             let status = await availability.status(
-                from: Locale.Language(identifier: "ko"),
-                to: Locale.Language(identifier: "en")
+                from: source.localeLanguage,
+                to: target
             )
             switch status {
                 case .installed:
@@ -65,6 +69,25 @@ struct ComicTranslationCapabilities: Sendable {
         }
         #endif
         return .unavailableOS
+    }
+
+    static func koreanEnglishPackStatus() async -> PackStatus {
+        if #available(iOS 16.0, *) {
+            return await packStatus(for: .korean)
+        }
+        return .unavailableOS
+    }
+
+    static func allPackStatuses() async -> [ComicSourceLanguage: PackStatus] {
+        var statuses: [ComicSourceLanguage: PackStatus] = [:]
+        for language in ComicSourceLanguage.allCases {
+            if #available(iOS 16.0, *) {
+                statuses[language] = await packStatus(for: language)
+            } else {
+                statuses[language] = .unavailableOS
+            }
+        }
+        return statuses
     }
 
     static func appleIntelligenceStatus() -> LLMAvailability {

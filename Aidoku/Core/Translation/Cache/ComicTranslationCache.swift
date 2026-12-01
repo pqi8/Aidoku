@@ -30,10 +30,10 @@ actor ComicTranslationCache {
     static func makeCacheKey(
         pageIdentifier: String,
         engineId: String,
-        sourceLanguage: String = "ko",
+        sourceLanguage: String = "auto",
         targetLanguage: String = "en"
     ) -> String {
-        let payload = "v1|\(sourceLanguage)|\(targetLanguage)|\(engineId)|\(pageIdentifier)"
+        let payload = "v2|\(sourceLanguage)|\(targetLanguage)|\(engineId)|\(pageIdentifier)"
         let digest = SHA256.hash(data: Data(payload.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }

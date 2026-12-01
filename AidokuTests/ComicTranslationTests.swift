@@ -7,6 +7,7 @@
 
 @testable import Aidoku
 import CoreGraphics
+import CryptoKit
 import Foundation
 import Testing
 import UIKit
@@ -42,6 +43,188 @@ import UIKit
         #expect(HangulTextFilter.normalizedKoreanText(input) == "안녕 하세요 반갑습니다 !")
         #expect(HangulTextFilter.normalizedKoreanText("첫째 줄\n둘째   줄\n\n셋째 줄") == "첫째 줄 둘째 줄 셋째 줄")
         #expect(HangulTextFilter.normalizedKoreanText(" \n\t ").isEmpty)
+    }
+}
+
+@Suite struct ComicLanguageDetectorTests {
+    @Test("Detects Spanish dialogue including short replies")
+    func detectsSpanishDialogue() {
+        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: ["fue mejor que conmigo"]) == .spanish)
+        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: ["¡No puede ser!"]) == .spanish)
+        #expect(
+            ComicLanguageDetector.detectPageLanguage(
+                bubbles: ["fue mejor que conmigo", "¡No puede ser!", "Sí", "No..."]
+            ) == .spanish
+        )
+
+        #expect(ComicLanguageDetector.shouldIncludeBubble("Sí", pageLanguage: .spanish))
+        #expect(ComicLanguageDetector.shouldIncludeBubble("No...", pageLanguage: .spanish))
+        #expect(ComicLanguageDetector.shouldIncludeBubble("fue mejor que conmigo", pageLanguage: .spanish))
+        #expect(!ComicLanguageDetector.shouldIncludeBubble("www.example.com", pageLanguage: .spanish))
+        #expect(!ComicLanguageDetector.shouldIncludeBubble("@scanlator", pageLanguage: .spanish))
+    }
+
+    @Test("Detects Korean pages and filters non-Korean English watermarks")
+    func detectsKoreanAndFiltersEnglishWatermark() {
+        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: ["안녕하세요", "조심해!"]) == .korean)
+        #expect(
+            ComicLanguageDetector.detectPageLanguage(
+                bubbles: ["안녕하세요", "조심해!", "Presented by ScanGroup", "www.example.com"]
+            ) == .korean
+        )
+
+        #expect(ComicLanguageDetector.shouldIncludeBubble("안녕하세요", pageLanguage: .korean))
+        #expect(ComicLanguageDetector.shouldIncludeBubble("조심해!", pageLanguage: .korean))
+        #expect(ComicLanguageDetector.shouldIncludeBubble("Level 99 달성!", pageLanguage: .korean))
+        #expect(!ComicLanguageDetector.shouldIncludeBubble("Presented by ScanGroup", pageLanguage: .korean))
+        #expect(!ComicLanguageDetector.shouldIncludeBubble("www.example.com", pageLanguage: .korean))
+    }
+
+    @Test("Detects Japanese kana and mixed kanji pages")
+    func detectsJapanesePages() {
+        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: ["どうしたの？", "待て！これは何だ"]) == .japanese)
+        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: ["どうしたの？"]) == .japanese)
+
+        #expect(ComicLanguageDetector.shouldIncludeBubble("どうしたの？", pageLanguage: .japanese))
+        #expect(ComicLanguageDetector.shouldIncludeBubble("待て！これは何だ", pageLanguage: .japanese))
+        #expect(!ComicLanguageDetector.shouldIncludeBubble("12345", pageLanguage: .japanese))
+        #expect(!ComicLanguageDetector.shouldIncludeBubble("Scanlation Team", pageLanguage: .japanese))
+    }
+
+    @Test("Detects Chinese Simplified and Traditional and uses chapter hints for shared Han characters")
+    func detectsChineseVariantsAndHintDisambiguation() {
+        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: ["你在干什么？", "快点跑吧！"]) == .chineseSimplified)
+        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: ["你在做什麼？", "這到底是怎麼回事？"]) == .chineseTraditional)
+
+        let sharedHanBubbles = ["今天", "大家"]
+        #expect(
+            ComicLanguageDetector.detectPageLanguage(
+                bubbles: sharedHanBubbles,
+                chapterLanguageHint: "zh-Hant"
+            ) == .chineseTraditional
+        )
+        #expect(
+            ComicLanguageDetector.detectPageLanguage(
+                bubbles: sharedHanBubbles,
+                chapterLanguageHint: "zh-TW"
+            ) == .chineseTraditional
+        )
+        #expect(
+            ComicLanguageDetector.detectPageLanguage(
+                bubbles: sharedHanBubbles,
+                chapterLanguageHint: "zh-Hans"
+            ) == .chineseSimplified
+        )
+        #expect(
+            ComicLanguageDetector.detectPageLanguage(
+                bubbles: sharedHanBubbles,
+                chapterLanguageHint: "ja"
+            ) == .japanese
+        )
+
+        #expect(ComicLanguageDetector.shouldIncludeBubble("今天", pageLanguage: .chineseSimplified))
+        #expect(ComicLanguageDetector.shouldIncludeBubble("這到底是怎麼回事？", pageLanguage: .chineseTraditional))
+        #expect(!ComicLanguageDetector.shouldIncludeBubble("English only", pageLanguage: .chineseSimplified))
+    }
+
+    @Test("Rejects English comic pages so English comics are not translated")
+    func rejectsEnglishPages() {
+        let englishBubbles = ["Wait a second! What happened here?", "I don't know."]
+        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: englishBubbles) == nil)
+        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: englishBubbles, chapterLanguageHint: "es") == nil)
+    }
+
+    @Test("Rejects URLs, pure digits, and @handles as noise")
+    func rejectsNoiseAndURLs() {
+        #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("www.example.com"))
+        #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("https://example.com/manga"))
+        #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("12345"))
+        #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("@scanlator"))
+        #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("   \n\t  "))
+        #expect(!ComicLanguageDetector.isNoiseOrNonTranslatable("¡No puede ser!"))
+
+        #expect(
+            ComicLanguageDetector.detectPageLanguage(
+                bubbles: ["www.example.com", "12345", "@scanlator"]
+            ) == nil
+        )
+    }
+
+    @Test("Maps chapter language identifiers and identifies English chapters")
+    func mapsChapterLanguagesAndDetectsEnglish() {
+        #expect(ComicSourceLanguage.from(chapterLanguage: "ko") == .korean)
+        #expect(ComicSourceLanguage.from(chapterLanguage: "ko-KR") == .korean)
+        #expect(ComicSourceLanguage.from(chapterLanguage: "Korean") == .korean)
+        #expect(ComicSourceLanguage.from(chapterLanguage: "ja") == .japanese)
+        #expect(ComicSourceLanguage.from(chapterLanguage: "jp") == .japanese)
+        #expect(ComicSourceLanguage.from(chapterLanguage: "ja-JP") == .japanese)
+        #expect(ComicSourceLanguage.from(chapterLanguage: "zh-Hant") == .chineseTraditional)
+        #expect(ComicSourceLanguage.from(chapterLanguage: "zh_TW") == .chineseTraditional)
+        #expect(ComicSourceLanguage.from(chapterLanguage: "zh-HK") == .chineseTraditional)
+        #expect(ComicSourceLanguage.from(chapterLanguage: "zh") == .chineseSimplified)
+        #expect(ComicSourceLanguage.from(chapterLanguage: "zh-Hans") == .chineseSimplified)
+        #expect(ComicSourceLanguage.from(chapterLanguage: "zh_CN") == .chineseSimplified)
+        #expect(ComicSourceLanguage.from(chapterLanguage: "es") == .spanish)
+        #expect(ComicSourceLanguage.from(chapterLanguage: "es-419") == .spanish)
+        #expect(ComicSourceLanguage.from(chapterLanguage: "Spanish") == .spanish)
+        #expect(ComicSourceLanguage.from(chapterLanguage: "en") == nil)
+        #expect(ComicSourceLanguage.from(chapterLanguage: "en-US") == nil)
+        #expect(ComicSourceLanguage.from(chapterLanguage: " ") == nil)
+        #expect(ComicSourceLanguage.from(chapterLanguage: nil) == nil)
+
+        #expect(ComicSourceLanguage.isEnglishChapter("en"))
+        #expect(ComicSourceLanguage.isEnglishChapter("en-US"))
+        #expect(ComicSourceLanguage.isEnglishChapter("en_GB"))
+        #expect(ComicSourceLanguage.isEnglishChapter("eng"))
+        #expect(ComicSourceLanguage.isEnglishChapter("English"))
+        #expect(!ComicSourceLanguage.isEnglishChapter("es"))
+        #expect(!ComicSourceLanguage.isEnglishChapter("ko"))
+        #expect(!ComicSourceLanguage.isEnglishChapter("ja"))
+        #expect(!ComicSourceLanguage.isEnglishChapter("zh"))
+        #expect(!ComicSourceLanguage.isEnglishChapter(""))
+        #expect(!ComicSourceLanguage.isEnglishChapter(nil))
+    }
+
+    @Test("Evaluates TranslationSettings.isTranslationActive with skipEnglishChapters and sessionOverride")
+    func translationSettingsSkipEnglishBehavior() {
+        let settings = TranslationSettings()
+        let enableKey = settings.enable.key
+        let skipKey = settings.skipEnglishChapters.key
+        let previousEnable = UserDefaults.standard.object(forKey: enableKey)
+        let previousSkip = UserDefaults.standard.object(forKey: skipKey)
+        defer {
+            if let previousEnable {
+                UserDefaults.standard.set(previousEnable, forKey: enableKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: enableKey)
+            }
+            if let previousSkip {
+                UserDefaults.standard.set(previousSkip, forKey: skipKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: skipKey)
+            }
+        }
+
+        settings.enable.set(false)
+        settings.skipEnglishChapters.set(true)
+        #expect(!settings.isTranslationActive(forLanguage: "ko", sessionOverride: nil))
+        #expect(!settings.isTranslationActive(forLanguage: "en", sessionOverride: nil))
+        #expect(settings.isTranslationActive(forLanguage: "en", sessionOverride: true))
+
+        settings.enable.set(true)
+        settings.skipEnglishChapters.set(false)
+        #expect(settings.isTranslationActive(forLanguage: "en", sessionOverride: nil))
+        #expect(settings.isTranslationActive(forLanguage: "es", sessionOverride: nil))
+
+        settings.skipEnglishChapters.set(true)
+        #expect(!settings.isTranslationActive(forLanguage: "en", sessionOverride: nil))
+        #expect(!settings.isTranslationActive(forLanguage: "en-US", sessionOverride: nil))
+        #expect(!settings.isTranslationActive(forLanguage: "English", sessionOverride: nil))
+        #expect(settings.isTranslationActive(forLanguage: "es", sessionOverride: nil))
+        #expect(settings.isTranslationActive(forLanguage: "ko", sessionOverride: nil))
+        #expect(settings.isTranslationActive(forLanguage: nil, sessionOverride: nil))
+        #expect(settings.isTranslationActive(forLanguage: "en", sessionOverride: true))
+        #expect(!settings.isTranslationActive(forLanguage: "es", sessionOverride: false))
     }
 }
 
@@ -229,6 +412,65 @@ import UIKit
             "왼쪽 말풍선",
             "밑에 말풍선"
         ])
+    }
+
+    @Test("Clusters vertical Japanese manga columns right-to-left then top-to-bottom without spaces")
+    func clusterAllLinesVerticalJapaneseManga() throws {
+        let imageSize = CGSize(width: 800, height: 1200)
+        let rightColumnTop = OCRLineObservation(
+            text: "どう",
+            normalizedRect: NormalizedRect(x: 0.65, y: 0.2, width: 0.05, height: 0.08),
+            confidence: 0.96
+        )
+        let rightColumnBottom = OCRLineObservation(
+            text: "した",
+            normalizedRect: NormalizedRect(x: 0.652, y: 0.295, width: 0.048, height: 0.08),
+            confidence: 0.95
+        )
+        let leftColumn = OCRLineObservation(
+            text: "の？",
+            normalizedRect: NormalizedRect(x: 0.57, y: 0.22, width: 0.05, height: 0.09),
+            confidence: 0.94
+        )
+
+        let bubbles = ComicBubbleClusterer.clusterAllLines(
+            [leftColumn, rightColumnBottom, rightColumnTop],
+            imageSize: imageSize,
+            readingRightToLeft: true
+        )
+        #expect(bubbles.count == 1)
+
+        let bubble = try #require(bubbles.first)
+        #expect(bubble.text == "どうしたの？")
+        #expect(abs(bubble.rect.x - 0.57) < 0.0001)
+        #expect(abs(bubble.rect.y - 0.2) < 0.0001)
+        #expect(abs(bubble.rect.width - 0.13) < 0.0001)
+        #expect(abs(bubble.rect.height - 0.175) < 0.0001)
+    }
+
+    @Test("Clusters multi-line Spanish bubble and joins lines with spaces")
+    func clusterAllLinesMultilineSpanishWithSpace() throws {
+        let imageSize = CGSize(width: 800, height: 1200)
+        let line1 = OCRLineObservation(
+            text: "fue mejor",
+            normalizedRect: NormalizedRect(x: 0.2, y: 0.2, width: 0.3, height: 0.03),
+            confidence: 0.96
+        )
+        let line2 = OCRLineObservation(
+            text: "que conmigo",
+            normalizedRect: NormalizedRect(x: 0.21, y: 0.24, width: 0.32, height: 0.03),
+            confidence: 0.95
+        )
+
+        let bubbles = ComicBubbleClusterer.clusterAllLines([line2, line1], imageSize: imageSize)
+        #expect(bubbles.count == 1)
+
+        let bubble = try #require(bubbles.first)
+        #expect(bubble.text == "fue mejor que conmigo")
+        #expect(abs(bubble.rect.x - 0.2) < 0.0001)
+        #expect(abs(bubble.rect.y - 0.2) < 0.0001)
+        #expect(abs(bubble.rect.width - 0.33) < 0.0001)
+        #expect(abs(bubble.rect.height - 0.07) < 0.0001)
     }
 }
 
@@ -475,6 +717,32 @@ import UIKit
         #expect(afterClearStats.pageCount == 0)
         #expect(afterClearStats.totalBytes == 0)
     }
+
+    @Test("makeCacheKey defaults to v2 auto-detected source language")
+    func cacheKeyDefaultsToAutoV2() {
+        let defaultKey = ComicTranslationCache.makeCacheKey(
+            pageIdentifier: "series/ch1/p1",
+            engineId: "mock-engine"
+        )
+        let explicitAutoKey = ComicTranslationCache.makeCacheKey(
+            pageIdentifier: "series/ch1/p1",
+            engineId: "mock-engine",
+            sourceLanguage: "auto",
+            targetLanguage: "en"
+        )
+        let explicitKoreanKey = ComicTranslationCache.makeCacheKey(
+            pageIdentifier: "series/ch1/p1",
+            engineId: "mock-engine",
+            sourceLanguage: "ko"
+        )
+        let expectedV2Digest = SHA256.hash(data: Data("v2|auto|en|mock-engine|series/ch1/p1".utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+
+        #expect(defaultKey == explicitAutoKey)
+        #expect(defaultKey == expectedV2Digest)
+        #expect(defaultKey != explicitKoreanKey)
+    }
 }
 
 @available(iOS 18.0, *)
@@ -482,10 +750,18 @@ private struct MockTranslationEngine: ComicTranslationEngine {
     actor Recorder {
         private(set) var callCount = 0
         private(set) var batches: [[String]] = []
+        private(set) var sourceLanguages: [Locale.Language] = []
+        private(set) var targetLanguages: [Locale.Language] = []
 
-        func record(_ texts: [String]) {
+        func record(
+            _ texts: [String],
+            sourceLanguage: Locale.Language,
+            targetLanguage: Locale.Language
+        ) {
             callCount += 1
             batches.append(texts)
+            sourceLanguages.append(sourceLanguage)
+            targetLanguages.append(targetLanguage)
         }
     }
 
@@ -500,14 +776,22 @@ private struct MockTranslationEngine: ComicTranslationEngine {
         targetLanguage: Locale.Language,
         context: PageTranslationContext
     ) async throws -> [String] {
-        await recorder.record(bubbles.map(\.text))
+        await recorder.record(
+            bubbles.map(\.text),
+            sourceLanguage: sourceLanguage,
+            targetLanguage: targetLanguage
+        )
         return try await handler(bubbles)
     }
 }
 
 @Suite struct ComicTranslationServiceTests {
-    private func makeKoreanTextPageImage(text: String = "안녕하세요") -> UIImage {
-        let size = CGSize(width: 600, height: 300)
+    private func makeTextPageImage(
+        text: String,
+        size: CGSize = CGSize(width: 600, height: 300),
+        fontSize: CGFloat = 64,
+        origin: CGPoint = CGPoint(x: 100, y: 110)
+    ) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
@@ -516,10 +800,10 @@ private struct MockTranslationEngine: ComicTranslationEngine {
             UIColor.white.setFill()
             rendererContext.fill(CGRect(origin: .zero, size: size))
             let attributes: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 64, weight: .bold),
+                .font: UIFont.systemFont(ofSize: fontSize, weight: .bold),
                 .foregroundColor: UIColor.black
             ]
-            NSString(string: text).draw(at: CGPoint(x: 100, y: 110), withAttributes: attributes)
+            NSString(string: text).draw(at: origin, withAttributes: attributes)
         }
     }
 
@@ -544,21 +828,25 @@ private struct MockTranslationEngine: ComicTranslationEngine {
         let expectedKey = service.cacheKey(for: context.pageIdentifier, mode: .automatic)
         let manualKey = ComicTranslationCache.makeCacheKey(
             pageIdentifier: context.pageIdentifier,
-            engineId: primary.id
+            engineId: primary.id,
+            sourceLanguage: "auto"
         )
         #expect(expectedKey == manualKey)
 
-        let image = makeKoreanTextPageImage()
+        let image = makeTextPageImage(text: "안녕하세요")
         let result = try await service.translatePage(image: image, context: context, mode: .automatic)
 
         #expect(result.cacheKey == expectedKey)
         #expect(result.engineId == primary.id)
+        #expect(result.sourceLanguage == "ko")
+        #expect(result.targetLanguage == "en")
         #expect(!result.bubbles.isEmpty)
         let hasExpectedPrimaryTranslation = result.bubbles.contains {
             $0.originalText.contains("안녕하세요") && $0.translatedText == "Primary: \($0.originalText)"
         }
         #expect(hasExpectedPrimaryTranslation)
         #expect(await primary.recorder.callCount == 1)
+        #expect(await primary.recorder.sourceLanguages.first?.languageCode?.identifier == "ko")
         #expect(await fallback.recorder.callCount == 0)
         #expect(await cache.result(forKey: expectedKey) == result)
 
@@ -586,22 +874,67 @@ private struct MockTranslationEngine: ComicTranslationEngine {
 
         let context = PageTranslationContext(pageIdentifier: "webtoon/ch1/page-2")
         let expectedKey = service.cacheKey(for: context.pageIdentifier, mode: .automatic)
-        let image = makeKoreanTextPageImage()
+        let image = makeTextPageImage(text: "안녕하세요")
         let result = try await service.translatePage(image: image, context: context, mode: .automatic)
 
         #expect(result.cacheKey == expectedKey)
         #expect(result.engineId == fallback.id)
+        #expect(result.sourceLanguage == "ko")
+        #expect(result.targetLanguage == "en")
         #expect(!result.bubbles.isEmpty)
         #expect(result.bubbles.allSatisfy { $0.translatedText == "Fallback: \($0.originalText)" })
         #expect(result.bubbles.contains { $0.originalText.contains("안녕하세요") })
         #expect(await primary.recorder.callCount == 1)
+        #expect(await primary.recorder.sourceLanguages.first?.languageCode?.identifier == "ko")
         #expect(await fallback.recorder.callCount == 1)
+        #expect(await fallback.recorder.sourceLanguages.first?.languageCode?.identifier == "ko")
         #expect(await cache.result(forKey: expectedKey) == result)
 
         let cachedHit = try await service.translatePage(image: image, context: context, mode: .automatic)
         #expect(cachedHit == result)
         #expect(await primary.recorder.callCount == 1)
         #expect(await fallback.recorder.callCount == 1)
+    }
+
+    @Test("Auto-detects Spanish comic page end-to-end and passes es sourceLanguage to engine")
+    func translatesSpanishPageEndToEnd() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ComicTranslationServiceSpanish-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let cache = ComicTranslationCache(directoryURL: tempDir)
+        let primary = MockTranslationEngine(id: "mock-primary", displayName: "Mock Primary") { bubbles in
+            bubbles.map { "Translated: \($0.text)" }
+        }
+        let service = ComicTranslationService(cache: cache) { _ in
+            (primary, nil)
+        }
+
+        let context = PageTranslationContext(pageIdentifier: "comic/es/ch1/page-1")
+        let expectedKey = service.cacheKey(for: context.pageIdentifier, mode: .automatic)
+        let image = makeTextPageImage(
+            text: "fue mejor que conmigo",
+            size: CGSize(width: 1000, height: 300),
+            fontSize: 48,
+            origin: CGPoint(x: 80, y: 110)
+        )
+        let result = try await service.translatePage(image: image, context: context, mode: .automatic)
+
+        #expect(result.cacheKey == expectedKey)
+        #expect(result.engineId == primary.id)
+        #expect(result.sourceLanguage == "es")
+        #expect(result.targetLanguage == "en")
+        #expect(!result.bubbles.isEmpty)
+        let hasSpanishTranslation = result.bubbles.contains {
+            $0.originalText.lowercased().contains("fue mejor que conmigo")
+                && $0.translatedText == "Translated: \($0.originalText)"
+        }
+        #expect(hasSpanishTranslation)
+
+        let recordedSourceLanguages = await primary.recorder.sourceLanguages
+        #expect(recordedSourceLanguages.count == 1)
+        #expect(recordedSourceLanguages.first?.languageCode?.identifier == "es")
+        #expect(await cache.result(forKey: expectedKey) == result)
     }
 
     @Test("translateBubbles falls back only for non-cancellation errors when fallback exists")
@@ -640,6 +973,8 @@ private struct MockTranslationEngine: ComicTranslationEngine {
         #expect(translated.count == 1)
         #expect(translated[0].originalText == "조심해!")
         #expect(translated[0].translatedText == "Watch out (조심해!)")
+        #expect(await failingPrimary.recorder.sourceLanguages.first?.languageCode?.identifier == "ko")
+        #expect(await succeedingFallback.recorder.sourceLanguages.first?.languageCode?.identifier == "ko")
 
         let cancellingPrimary = MockTranslationEngine(id: "cancelling", displayName: "Cancelling") { _ in
             throw ComicTranslationError.cancelled

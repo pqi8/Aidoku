@@ -137,8 +137,18 @@ enum ComicBubbleClusterer {
             .map(\.observation)
     }
 
-    /// Groups line-level OCR observations into speech bubbles and sorts them into reading order.
+    /// Groups line-level OCR observations into Korean speech bubbles and sorts them into reading order.
     static func clusterLines(
+        _ lines: [OCRLineObservation],
+        imageSize: CGSize,
+        readingRightToLeft: Bool = false
+    ) -> [(text: String, rect: NormalizedRect)] {
+        clusterAllLines(lines, imageSize: imageSize, readingRightToLeft: readingRightToLeft)
+            .filter { HangulTextFilter.shouldTranslateBubble($0.text) }
+    }
+
+    /// Groups line-level OCR observations across supported scripts into speech bubbles in reading order.
+    static func clusterAllLines(
         _ lines: [OCRLineObservation],
         imageSize: CGSize,
         readingRightToLeft: Bool = false
@@ -172,7 +182,7 @@ enum ComicBubbleClusterer {
                 component.append(pixelLines[currentIndex])
 
                 for candidateIndex in pixelLines.indices where !visited[candidateIndex] {
-                    if areNeighbors(pixelLines[currentIndex].pixelRect, pixelLines[candidateIndex].pixelRect) {
+                    if areNeighbors(pixelLines[currentIndex], pixelLines[candidateIndex]) {
                         visited[candidateIndex] = true
                         queue.append(candidateIndex)
                     }
@@ -229,7 +239,57 @@ enum ComicBubbleClusterer {
         return iou > 0.35 || containment > 0.65
     }
 
-    private static func areNeighbors(_ a: CGRect, _ b: CGRect) -> Bool {
+    private static func isVerticalLine(_ line: PixelLine) -> Bool {
+        let trimmed = line.observation.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return line.pixelRect.height > line.pixelRect.width * 1.35
+            && (trimmed.count >= 2 || line.pixelRect.height > line.pixelRect.width * 1.5)
+    }
+
+    private static func isVerticalClusterPair(_ lhs: PixelLine, _ rhs: PixelLine) -> Bool {
+        if isVerticalLine(lhs) && isVerticalLine(rhs) {
+            return true
+        }
+        let pair: (vertical: PixelLine, short: PixelLine)? = if isVerticalLine(lhs) {
+            (lhs, rhs)
+        } else if isVerticalLine(rhs) {
+            (rhs, lhs)
+        } else {
+            nil
+        }
+        guard let pair else { return false }
+        let trimmed = pair.short.observation.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 2 else { return false }
+        return pair.short.pixelRect.height <= pair.vertical.pixelRect.height
+            && pair.short.pixelRect.width <= pair.vertical.pixelRect.width * 1.6
+    }
+
+    private static func areNeighbors(_ lhs: PixelLine, _ rhs: PixelLine) -> Bool {
+        let a = lhs.pixelRect
+        let b = rhs.pixelRect
+
+        if isVerticalClusterPair(lhs, rhs) {
+            let minWidth = min(a.width, b.width)
+            let maxWidth = max(a.width, b.width)
+            let fontRatio = maxWidth / max(minWidth, 1)
+            guard fontRatio <= 2.4 else { return false }
+
+            let colWidth = max(minWidth, 8)
+            let overlapWidth = max(0, min(a.maxX, b.maxX) - max(a.minX, b.minX))
+            let horizontalOverlapRatio = minWidth > 0 ? overlapWidth / minWidth : 0
+            let verticalGap = max(b.minY - a.maxY, a.minY - b.maxY)
+            if horizontalOverlapRatio > 0.4 && verticalGap >= -colWidth * 0.5 && verticalGap <= colWidth * 1.8 {
+                return true
+            }
+
+            let overlapHeight = max(0, min(a.maxY, b.maxY) - max(a.minY, b.minY))
+            let minHeight = min(a.height, b.height)
+            let verticalOverlapRatio = minHeight > 0 ? overlapHeight / minHeight : 0
+            let horizontalGap = max(b.minX - a.maxX, a.minX - b.maxX)
+            return verticalOverlapRatio > 0.35
+                && horizontalGap >= -colWidth * 0.4
+                && horizontalGap <= colWidth * 1.35
+        }
+
         let minHeight = min(a.height, b.height)
         let maxHeight = max(a.height, b.height)
         let fontRatio = maxHeight / max(minHeight, 1)
@@ -262,6 +322,77 @@ enum ComicBubbleClusterer {
     ) -> BuiltBubble? {
         guard !component.isEmpty else { return nil }
 
+        var verticalCount = 0
+        for line in component where isVerticalLine(line) {
+            verticalCount += 1
+        }
+
+        let joinedText = verticalCount > component.count / 2
+            ? joinedVerticalText(from: component)
+            : joinedHorizontalText(from: component)
+        guard !ComicLanguageDetector.isNoiseOrNonTranslatable(joinedText) else { return nil }
+
+        var unionRect = component[0].pixelRect
+        for item in component.dropFirst() {
+            unionRect = unionRect.union(item.pixelRect)
+        }
+
+        let normalizedRect = NormalizedRect(
+            x: Double(unionRect.origin.x) / Double(imageSize.width),
+            y: Double(unionRect.origin.y) / Double(imageSize.height),
+            width: Double(unionRect.width) / Double(imageSize.width),
+            height: Double(unionRect.height) / Double(imageSize.height)
+        ).clamped()
+
+        return BuiltBubble(text: joinedText, pixelRect: unionRect, normalizedRect: normalizedRect)
+    }
+
+    private static func joinedVerticalText(from component: [PixelLine]) -> String {
+        let sortedWidths = component.map(\.pixelRect.width).sorted()
+        let medianWidth = max(sortedWidths[sortedWidths.count / 2], 1)
+        let colBand = medianWidth * 0.55
+
+        struct Column {
+            var centerX: CGFloat
+            var items: [PixelLine]
+        }
+
+        let sortedByX = component.sorted { $0.pixelRect.midX > $1.pixelRect.midX }
+        var columns: [Column] = []
+
+        for item in sortedByX {
+            let midX = item.pixelRect.midX
+            if
+                let columnIndex = columns.indices.min(by: {
+                    abs(columns[$0].centerX - midX) < abs(columns[$1].centerX - midX)
+                }),
+                abs(columns[columnIndex].centerX - midX) <= colBand
+            {
+                columns[columnIndex].items.append(item)
+                let count = CGFloat(columns[columnIndex].items.count)
+                columns[columnIndex].centerX = (columns[columnIndex].centerX * (count - 1) + midX) / count
+            } else {
+                columns.append(Column(centerX: midX, items: [item]))
+            }
+        }
+
+        columns.sort { $0.centerX > $1.centerX }
+
+        let orderedTexts = columns.flatMap { column in
+            column.items
+                .sorted { lhs, rhs in
+                    if lhs.pixelRect.midY != rhs.pixelRect.midY {
+                        return lhs.pixelRect.midY < rhs.pixelRect.midY
+                    }
+                    return lhs.pixelRect.midX > rhs.pixelRect.midX
+                }
+                .map(\.observation.text)
+        }
+
+        return ComicLanguageDetector.normalizeBubbleText(orderedTexts.joined(), usesSpaces: false)
+    }
+
+    private static func joinedHorizontalText(from component: [PixelLine]) -> String {
         let sortedHeights = component.map(\.pixelRect.height).sorted()
         let medianHeight = max(sortedHeights[sortedHeights.count / 2], 1)
         let rowThreshold = medianHeight * 0.55
@@ -303,22 +434,10 @@ enum ComicBubbleClusterer {
                 .map(\.observation.text)
         }
 
-        let joinedText = HangulTextFilter.normalizedKoreanText(orderedTexts.joined(separator: " "))
-        guard HangulTextFilter.shouldTranslateBubble(joinedText) else { return nil }
-
-        var unionRect = component[0].pixelRect
-        for item in component.dropFirst() {
-            unionRect = unionRect.union(item.pixelRect)
-        }
-
-        let normalizedRect = NormalizedRect(
-            x: Double(unionRect.origin.x) / Double(imageSize.width),
-            y: Double(unionRect.origin.y) / Double(imageSize.height),
-            width: Double(unionRect.width) / Double(imageSize.width),
-            height: Double(unionRect.height) / Double(imageSize.height)
-        ).clamped()
-
-        return BuiltBubble(text: joinedText, pixelRect: unionRect, normalizedRect: normalizedRect)
+        let rawText = orderedTexts.joined(separator: " ")
+        let usesSpaces = ComicLanguageDetector.containsHangul(rawText)
+            || ComicLanguageDetector.containsLatinLetters(rawText)
+        return ComicLanguageDetector.normalizeBubbleText(rawText, usesSpaces: usesSpaces)
     }
 
     private static func sortBubblesInReadingOrder(

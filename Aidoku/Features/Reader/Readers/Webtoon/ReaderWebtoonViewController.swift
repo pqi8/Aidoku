@@ -1046,8 +1046,8 @@ extension ReaderWebtoonViewController: ASCollectionDelegate {
                 pageNode.refreshComicTranslation(force: false)
             }
             pageNode.reapplyComicTranslationAppearance()
-            if comicTranslationActive, case .needsLanguagePack = pageNode.currentComicTranslationState {
-                comicTranslationStateHandler?(.needsLanguagePack)
+            if comicTranslationActive, case let .needsLanguagePack(language) = pageNode.currentComicTranslationState {
+                comicTranslationStateHandler?(.needsLanguagePack(language))
             }
         }
     }

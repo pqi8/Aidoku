@@ -62,9 +62,9 @@ enum ComicTranslationScheduler {
                 await onStateChange(.translated(result))
             } catch is CancellationError, ComicTranslationError.cancelled {
                 // Cancelled translations should leave UI state undisturbed.
-            } catch ComicTranslationError.languagePackNotInstalled {
+            } catch let ComicTranslationError.languagePackNotInstalled(language) {
                 guard !Task.isCancelled else { return }
-                await onStateChange(.needsLanguagePack)
+                await onStateChange(.needsLanguagePack(language))
             } catch {
                 guard !Task.isCancelled else { return }
                 await onStateChange(.failed(error.localizedDescription))

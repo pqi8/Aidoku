@@ -866,26 +866,23 @@ extension Settings {
         ),
         .init(
             requires: AppSettings.translation.enable.key,
-            value: .group(.init(
-                footer: "TRANSLATION_ONLY_KOREAN_INFO",
-                items: [
-                    .init(
-                        key: AppSettings.translation.engine.key,
-                        title: NSLocalizedString("TRANSLATION_ENGINE"),
-                        notification: Notification.Name.translationSettingsChanged.rawValue,
-                        value: .select(.init(
-                            values: TranslationEngineMode.allCases.map(\.rawValue),
-                            titles: TranslationEngineMode.allCases.map(\.title)
-                        ))
-                    ),
-                    .init(
-                        key: AppSettings.translation.onlyKoreanChapters.key,
-                        title: NSLocalizedString("TRANSLATION_ONLY_KOREAN"),
-                        notification: Notification.Name.translationSettingsChanged.rawValue,
-                        value: .toggle(.init())
-                    )
-                ]
-            ))
+            value: .group(.init(items: [
+                .init(
+                    key: AppSettings.translation.engine.key,
+                    title: NSLocalizedString("TRANSLATION_ENGINE"),
+                    notification: Notification.Name.translationSettingsChanged.rawValue,
+                    value: .select(.init(
+                        values: TranslationEngineMode.allCases.map(\.rawValue),
+                        titles: TranslationEngineMode.allCases.map(\.title)
+                    ))
+                ),
+                .init(
+                    key: AppSettings.translation.skipEnglishChapters.key,
+                    title: NSLocalizedString("TRANSLATION_SKIP_ENGLISH"),
+                    notification: Notification.Name.translationSettingsChanged.rawValue,
+                    value: .toggle(.init(subtitle: NSLocalizedString("TRANSLATION_SKIP_ENGLISH_INFO")))
+                )
+            ]))
         ),
         .init(
             requires: AppSettings.translation.enable.key,

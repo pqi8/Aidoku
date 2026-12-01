@@ -12,7 +12,9 @@ import FoundationModels
 @available(iOS 26.0, *)
 @Generable
 struct ComicBubbleTranslationBatch: Sendable {
-    @Guide(description: "Natural, concise English comic dialogue translations in the exact same count and order as the numbered Korean bubbles.")
+    @Guide(
+        description: "Natural, concise English comic dialogue translations in the exact same count and order as the numbered comic speech bubbles."
+    )
     var translations: [String]
 }
 
@@ -188,10 +190,10 @@ struct FoundationModelsTranslationEngine: ComicTranslationEngine {
         sourceLanguage: Locale.Language,
         targetLanguage: Locale.Language
     ) -> String {
-        let sourceName = Self.languageDisplayName(for: sourceLanguage, fallback: "Korean")
+        let sourceName = Self.languageDisplayName(for: sourceLanguage, fallback: "Source")
         let targetName = Self.languageDisplayName(for: targetLanguage, fallback: "English")
         return """
-        You are translating \(sourceName) manhwa/webtoon speech bubbles into natural \(targetName) comic dialogue.
+        You are translating \(sourceName) comic/manga/manhwa/webtoon speech bubbles into natural \(targetName) comic dialogue.
         Preserve the speaker's tone, emotion, casual slang, and sound effects naturally.
         Keep each line concise so it fits comfortably inside a comic speech bubble.
         Do not add explanations, translator notes, or numbering prefixes.

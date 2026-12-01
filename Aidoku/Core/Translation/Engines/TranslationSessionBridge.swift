@@ -31,6 +31,7 @@ final class TranslationSessionBridge: ObservableObject {
     private struct PendingJob {
         let id: UUID
         let kind: JobKind
+        let source: Locale.Language
         let continuation: CheckedContinuation<JobOutcome, Error>
     }
 
@@ -52,7 +53,7 @@ final class TranslationSessionBridge: ObservableObject {
 
         if let job = pendingJob {
             pendingJob = nil
-            job.continuation.resume(throwing: ComicTranslationError.languagePackNotInstalled)
+            job.continuation.resume(throwing: Self.packNotInstalledError(for: job.source))
         }
         let inFlight = inFlightContinuations
         inFlightContinuations.removeAll()
@@ -64,7 +65,7 @@ final class TranslationSessionBridge: ObservableObject {
 
     func requestLanguagePackDownload(source: Locale.Language, target: Locale.Language) async throws {
         guard activeHostCount > 0 else {
-            throw ComicTranslationError.languagePackNotInstalled
+            throw Self.packNotInstalledError(for: source)
         }
         _ = try await runHostedJob(kind: .prepare, source: source, target: target)
     }
@@ -96,7 +97,10 @@ final class TranslationSessionBridge: ObservableObject {
                     await completeJob(id: job.id, result: .success(.translated(translated)))
             }
         } catch {
-            await completeJob(id: job.id, result: .failure(ComicTranslationError.mapped(from: error)))
+            await completeJob(
+                id: job.id,
+                result: .failure(ComicTranslationError.mapped(from: error, sourceLanguage: job.source))
+            )
         }
     }
 
@@ -113,7 +117,7 @@ final class TranslationSessionBridge: ObservableObject {
 
         try Task.checkCancellation()
         guard activeHostCount > 0 else {
-            throw ComicTranslationError.languagePackNotInstalled
+            throw Self.packNotInstalledError(for: source)
         }
 
         // Reset to nil and yield a runloop turn so SwiftUI always fires `.translationTask`.
@@ -122,7 +126,7 @@ final class TranslationSessionBridge: ObservableObject {
 
         try Task.checkCancellation()
         guard activeHostCount > 0 else {
-            throw ComicTranslationError.languagePackNotInstalled
+            throw Self.packNotInstalledError(for: source)
         }
 
         let jobID = UUID()
@@ -133,10 +137,10 @@ final class TranslationSessionBridge: ObservableObject {
                     return
                 }
                 guard activeHostCount > 0 else {
-                    continuation.resume(throwing: ComicTranslationError.languagePackNotInstalled)
+                    continuation.resume(throwing: Self.packNotInstalledError(for: source))
                     return
                 }
-                pendingJob = PendingJob(id: jobID, kind: kind, continuation: continuation)
+                pendingJob = PendingJob(id: jobID, kind: kind, source: source, continuation: continuation)
                 configuration = TranslationSession.Configuration(source: source, target: target)
             }
         } onCancel: {
@@ -189,11 +193,21 @@ final class TranslationSessionBridge: ObservableObject {
         waiter.continuation.resume(throwing: CancellationError())
     }
 
-    private func takePendingJob() -> (id: UUID, kind: JobKind)? {
+    private struct TakenJob: Sendable {
+        let id: UUID
+        let kind: JobKind
+        let source: Locale.Language
+    }
+
+    private func takePendingJob() -> TakenJob? {
         guard let job = pendingJob else { return nil }
         pendingJob = nil
         inFlightContinuations[job.id] = job.continuation
-        return (id: job.id, kind: job.kind)
+        return TakenJob(id: job.id, kind: job.kind, source: job.source)
+    }
+
+    private nonisolated static func packNotInstalledError(for source: Locale.Language) -> ComicTranslationError {
+        .languagePackNotInstalled(ComicSourceLanguage.from(localeLanguage: source) ?? .korean)
     }
 
     private func completeJob(id: UUID, result: Result<JobOutcome, Error>) {

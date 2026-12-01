@@ -9,6 +9,120 @@ import CoreGraphics
 import Foundation
 import UIKit
 
+enum ComicSourceLanguage: String, CaseIterable, Codable, Equatable, Sendable {
+    case korean = "ko"
+    case japanese = "ja"
+    case chineseSimplified = "zh-Hans"
+    case chineseTraditional = "zh-Hant"
+    case spanish = "es"
+
+    @available(iOS 16.0, *)
+    var localeLanguage: Locale.Language {
+        Locale.Language(identifier: rawValue)
+    }
+
+    var visionLanguageIdentifier: String {
+        switch self {
+            case .korean: "ko-KR"
+            case .japanese: "ja-JP"
+            case .chineseSimplified: "zh-Hans"
+            case .chineseTraditional: "zh-Hant"
+            case .spanish: "es-ES"
+        }
+    }
+
+    var usesSpacesBetweenLines: Bool {
+        switch self {
+            case .korean, .spanish: true
+            case .japanese, .chineseSimplified, .chineseTraditional: false
+        }
+    }
+
+    var displayName: String {
+        switch self {
+            case .korean: NSLocalizedString("TRANSLATION_LANG_KOREAN")
+            case .japanese: NSLocalizedString("TRANSLATION_LANG_JAPANESE")
+            case .chineseSimplified: NSLocalizedString("TRANSLATION_LANG_CHINESE_SIMPLIFIED")
+            case .chineseTraditional: NSLocalizedString("TRANSLATION_LANG_CHINESE_TRADITIONAL")
+            case .spanish: NSLocalizedString("TRANSLATION_LANG_SPANISH")
+        }
+    }
+
+    static func from(chapterLanguage: String?) -> ComicSourceLanguage? {
+        guard
+            let normalized = chapterLanguage?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: "_", with: "-"),
+            !normalized.isEmpty
+        else {
+            return nil
+        }
+
+        if normalized == "ko" || normalized.hasPrefix("ko-") || normalized == "kor" || normalized == "korean" {
+            return .korean
+        }
+        if normalized == "ja" || normalized == "jp" || normalized.hasPrefix("ja-") || normalized == "jpn" || normalized == "japanese" {
+            return .japanese
+        }
+        if
+            normalized == "zh-hant"
+            || normalized.hasPrefix("zh-hant-")
+            || normalized == "zh-tw"
+            || normalized == "zh-hk"
+            || normalized == "zh-mo"
+            || normalized.contains("traditional")
+        {
+            return .chineseTraditional
+        }
+        if normalized == "zh" || normalized.hasPrefix("zh-") || normalized == "zho" || normalized == "chi" || normalized.contains("chinese") {
+            return .chineseSimplified
+        }
+        if normalized == "es" || normalized.hasPrefix("es-") || normalized == "spa" || normalized == "spanish" {
+            return .spanish
+        }
+        return nil
+    }
+
+    @available(iOS 16.0, *)
+    static func from(localeLanguage: Locale.Language) -> ComicSourceLanguage? {
+        let code = localeLanguage.languageCode?.identifier.lowercased()
+        switch code {
+            case "ko":
+                return .korean
+            case "ja":
+                return .japanese
+            case "es":
+                return .spanish
+            case "zh":
+                let script = localeLanguage.script?.identifier.lowercased()
+                let region = localeLanguage.region?.identifier.lowercased()
+                if script == "hant" || region == "tw" || region == "hk" || region == "mo" {
+                    return .chineseTraditional
+                }
+                return .chineseSimplified
+            default:
+                return from(chapterLanguage: localeLanguage.maximalIdentifier)
+        }
+    }
+
+    static func isEnglishChapter(_ language: String?) -> Bool {
+        guard
+            let normalized = language?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: "_", with: "-"),
+            !normalized.isEmpty
+        else {
+            return false
+        }
+        return normalized == "en"
+            || normalized.hasPrefix("en-")
+            || normalized == "eng"
+            || normalized == "english"
+    }
+}
+
 struct RGBAColor: Codable, Equatable, Sendable {
     var red: Double
     var green: Double
@@ -117,14 +231,14 @@ enum PageTranslationState: Sendable {
     case idle
     case translating
     case translated(PageTranslationResult)
-    case needsLanguagePack
+    case needsLanguagePack(ComicSourceLanguage)
     case failed(String)
 }
 
 enum ComicTranslationError: Error, LocalizedError, Sendable {
     case unsupportedOS
     case unsupportedLanguagePair
-    case languagePackNotInstalled
+    case languagePackNotInstalled(ComicSourceLanguage)
     case appleIntelligenceUnavailable(String)
     case emptyImage
     case translationFailed(String)
@@ -136,8 +250,8 @@ enum ComicTranslationError: Error, LocalizedError, Sendable {
                 NSLocalizedString("TRANSLATION_ERROR_UNSUPPORTED_OS")
             case .unsupportedLanguagePair:
                 NSLocalizedString("TRANSLATION_ERROR_UNSUPPORTED_PAIR")
-            case .languagePackNotInstalled:
-                NSLocalizedString("TRANSLATION_ERROR_PACK_REQUIRED")
+            case let .languagePackNotInstalled(language):
+                String(format: NSLocalizedString("TRANSLATION_ERROR_PACK_REQUIRED_FORMAT"), language.displayName)
             case let .appleIntelligenceUnavailable(reason):
                 reason
             case .emptyImage:

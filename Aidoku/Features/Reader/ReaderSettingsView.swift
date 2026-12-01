@@ -482,10 +482,10 @@ extension ReaderSettingsView {
                 )
                 SettingView(
                     setting: .init(
-                        key: AppSettings.translation.onlyKoreanChapters.key,
-                        title: NSLocalizedString("TRANSLATION_ONLY_KOREAN"),
+                        key: AppSettings.translation.skipEnglishChapters.key,
+                        title: NSLocalizedString("TRANSLATION_SKIP_ENGLISH"),
                         notification: Notification.Name.translationSettingsChanged.rawValue,
-                        value: .toggle(.init(subtitle: NSLocalizedString("TRANSLATION_ONLY_KOREAN_INFO")))
+                        value: .toggle(.init(subtitle: NSLocalizedString("TRANSLATION_SKIP_ENGLISH_INFO")))
                     )
                 )
                 SettingView(

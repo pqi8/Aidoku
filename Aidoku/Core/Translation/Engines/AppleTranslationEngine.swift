@@ -30,7 +30,9 @@ struct AppleTranslationEngine: ComicTranslationEngine {
             case .unsupported:
                 throw ComicTranslationError.unsupportedLanguagePair
             case .supported:
-                throw ComicTranslationError.languagePackNotInstalled
+                throw ComicTranslationError.languagePackNotInstalled(
+                    ComicSourceLanguage.from(localeLanguage: sourceLanguage) ?? .korean
+                )
             case .installed:
                 guard !bubbles.isEmpty else { return [] }
                 let texts = bubbles.map(\.text)
@@ -40,7 +42,7 @@ struct AppleTranslationEngine: ComicTranslationEngine {
                         let session = TranslationSession(installedSource: sourceLanguage, target: targetLanguage)
                         return try await session.translateInOrder(texts)
                     } catch {
-                        throw ComicTranslationError.mapped(from: error)
+                        throw ComicTranslationError.mapped(from: error, sourceLanguage: sourceLanguage)
                     }
                 } else {
                     return try await TranslationSessionBridge.shared.translateWithHostedSession(
@@ -96,7 +98,7 @@ extension TranslationSession {
 
 @available(iOS 18.0, *)
 extension ComicTranslationError {
-    static func mapped(from error: Error) -> Error {
+    static func mapped(from error: Error, sourceLanguage: Locale.Language? = nil) -> Error {
         if error is CancellationError || error is ComicTranslationError {
             return error
         }
@@ -108,7 +110,9 @@ extension ComicTranslationError {
             default:
                 if #available(iOS 26.0, *) {
                     if case TranslationError.notInstalled = error {
-                        return ComicTranslationError.languagePackNotInstalled
+                        return ComicTranslationError.languagePackNotInstalled(
+                            sourceLanguage.flatMap(ComicSourceLanguage.from(localeLanguage:)) ?? .korean
+                        )
                     }
                     if case TranslationError.alreadyCancelled = error {
                         return CancellationError()

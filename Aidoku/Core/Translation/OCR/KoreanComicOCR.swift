@@ -10,11 +10,26 @@ import Vision
 
 @available(iOS 18.0, *)
 enum KoreanComicOCR {
-    /// Recognizes Korean speech-bubble text in `image`, tiling tall webtoon strips when needed.
-    static func extractBubbles(
+    struct ExtractedPage: Sendable {
+        let detectedLanguage: ComicSourceLanguage?
+        let bubbles: [OCRTextBubble]
+    }
+
+    private static let defaultRecognitionLanguageIdentifiers = [
+        "ko-KR",
+        "ja-JP",
+        "zh-Hans",
+        "zh-Hant",
+        "es-ES",
+        "en-US"
+    ]
+
+    /// Recognizes speech-bubble text in `image`, auto-detecting comic language and tiling tall strips when needed.
+    static func extractPage(
         from image: UIImage,
+        chapterLanguageHint: String? = nil,
         readingRightToLeft: Bool = false
-    ) async throws -> [OCRTextBubble] {
+    ) async throws -> ExtractedPage {
         guard let cgImage = orientedCGImage(from: image) else {
             throw ComicTranslationError.emptyImage
         }
@@ -27,6 +42,7 @@ enum KoreanComicOCR {
             throw ComicTranslationError.emptyImage
         }
 
+        let prioritizedLanguages = prioritizedRecognitionLanguages(chapterLanguageHint: chapterLanguageHint)
         var tiledObservations: [(observation: OCRLineObservation, touchesInternalTileEdge: Bool)] = []
 
         for tile in tiles {
@@ -41,7 +57,7 @@ enum KoreanComicOCR {
                 tileImage = cropped
             }
 
-            let results = try await recognizeText(in: tileImage)
+            let results = try await recognizeText(in: tileImage, prioritizedLanguages: prioritizedLanguages)
             for observation in results {
                 guard let candidate = observation.topCandidates(1).first else { continue }
                 let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -71,13 +87,34 @@ enum KoreanComicOCR {
         }
 
         let deduplicated = ComicBubbleClusterer.deduplicateTiledObservations(tiledObservations)
-        let clustered = ComicBubbleClusterer.clusterLines(
+        let clustered = ComicBubbleClusterer.clusterAllLines(
             deduplicated,
             imageSize: CGSize(width: cgImage.width, height: cgImage.height),
             readingRightToLeft: readingRightToLeft
         )
 
-        return clustered.enumerated().map { index, bubble in
+        guard
+            let detectedLanguage = ComicLanguageDetector.detectPageLanguage(
+                bubbles: clustered.map(\.text),
+                chapterLanguageHint: chapterLanguageHint
+            )
+        else {
+            return ExtractedPage(detectedLanguage: nil, bubbles: [])
+        }
+
+        let filteredBubbles: [(text: String, rect: NormalizedRect)] = clustered.compactMap { bubble in
+            guard ComicLanguageDetector.shouldIncludeBubble(bubble.text, pageLanguage: detectedLanguage) else {
+                return nil
+            }
+            let normalizedText = ComicLanguageDetector.normalizeBubbleText(
+                bubble.text,
+                usesSpaces: detectedLanguage.usesSpacesBetweenLines
+            )
+            guard !normalizedText.isEmpty else { return nil }
+            return (text: normalizedText, rect: bubble.rect)
+        }
+
+        let ocrBubbles = filteredBubbles.enumerated().map { index, bubble in
             let colors = BubbleColorSampler.sampleColors(in: cgImage, normalizedRect: bubble.rect)
             return OCRTextBubble(
                 id: index,
@@ -88,17 +125,38 @@ enum KoreanComicOCR {
                 isArtworkBackdrop: colors.isArtworkBackdrop
             )
         }
+
+        return ExtractedPage(detectedLanguage: detectedLanguage, bubbles: ocrBubbles)
     }
 
-    private static func recognizeText(in cgImage: CGImage) async throws -> [RecognizedTextObservation] {
+    /// Recognizes speech-bubble text in `image`, tiling tall webtoon strips when needed.
+    static func extractBubbles(
+        from image: UIImage,
+        readingRightToLeft: Bool = false
+    ) async throws -> [OCRTextBubble] {
+        try await extractPage(from: image, readingRightToLeft: readingRightToLeft).bubbles
+    }
+
+    private static func prioritizedRecognitionLanguages(chapterLanguageHint: String?) -> [Locale.Language] {
+        var identifiers: [String] = []
+        if let hintIdentifier = ComicSourceLanguage.from(chapterLanguage: chapterLanguageHint)?.visionLanguageIdentifier {
+            identifiers.append(hintIdentifier)
+        }
+        for identifier in defaultRecognitionLanguageIdentifiers where !identifiers.contains(identifier) {
+            identifiers.append(identifier)
+        }
+        return identifiers.map { Locale.Language(identifier: $0) }
+    }
+
+    private static func recognizeText(
+        in cgImage: CGImage,
+        prioritizedLanguages: [Locale.Language]
+    ) async throws -> [RecognizedTextObservation] {
         var request = RecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
-        request.automaticallyDetectsLanguage = false
-        request.recognitionLanguages = [
-            Locale.Language(identifier: "ko-KR"),
-            Locale.Language(identifier: "en-US")
-        ]
+        request.automaticallyDetectsLanguage = true
+        request.recognitionLanguages = prioritizedLanguages
 
         do {
             return try await request.perform(on: cgImage)
