@@ -14,12 +14,9 @@ import Translation
 struct TranslationSettingsDetailView: View {
     @Environment(\.scenePhase) private var scenePhase
 
-    @ObservedObject private var localModelManager = LlamaCPPModelManager.shared
-
     @State private var llmStatus: ComicTranslationCapabilities.LLMAvailability = .unavailableOS
     @State private var packStatuses: [ComicSourceLanguage: ComicTranslationCapabilities.PackStatus] = [:]
     @State private var cacheStats: (pageCount: Int, totalBytes: Int) = (0, 0)
-    @State private var selectedLocalModel = AppSettings.translation.localModel.get()
     @State private var isClearingCache = false
     @State private var downloadingLanguage: ComicSourceLanguage?
     @State private var downloadError: String?
@@ -31,7 +28,8 @@ struct TranslationSettingsDetailView: View {
     var body: some View {
         List {
             statusSection
-            localModelsSection
+            RemoteLLMServerSectionView()
+            LocalTranslationModelsSection()
             offlinePacksSection
             cacheSection
         }
@@ -53,21 +51,6 @@ struct TranslationSettingsDetailView: View {
                 await refreshCacheStats()
             }
         }
-        .onReceive(
-            NotificationCenter.default.publisher(for: .translationSettingsChanged)
-                .receive(on: DispatchQueue.main)
-        ) { _ in
-            selectedLocalModel = AppSettings.translation.localModel.get()
-        }
-        .onReceive(
-            NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
-                .receive(on: DispatchQueue.main)
-        ) { _ in
-            let current = AppSettings.translation.localModel.get()
-            if selectedLocalModel != current {
-                selectedLocalModel = current
-            }
-        }
     }
 
     private var statusSection: some View {
@@ -81,114 +64,6 @@ struct TranslationSettingsDetailView: View {
         } header: {
             Text(NSLocalizedString("TRANSLATION_ENGINE_STATUS"))
         }
-    }
-
-    private var localModelsSection: some View {
-        Section {
-            ForEach(LocalLLMModel.allCases) { model in
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(model.displayName)
-                        Text(model.subtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    localModelTrailingView(for: model)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-            }
-        } header: {
-            Text(NSLocalizedString("TRANSLATION_LOCAL_MODELS", comment: "Local Models (EXAONE / GGUF)"))
-        } footer: {
-            if let localModelErrorText {
-                Text(localModelErrorText)
-                    .foregroundStyle(.red)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func localModelTrailingView(for model: LocalLLMModel) -> some View {
-        switch localModelManager.states[model] ?? .notDownloaded {
-            case .notDownloaded:
-                Button(NSLocalizedString("TRANSLATION_DOWNLOAD_BUTTON")) {
-                    localModelManager.startDownload(model)
-                }
-                .buttonStyle(.borderless)
-            case let .downloading(progress, downloadedBytes, totalBytes):
-                HStack(spacing: 8) {
-                    VStack(alignment: .trailing, spacing: 2) {
-                        ProgressView(value: progress)
-                            .frame(width: 70)
-                        Text(downloadProgressLabel(downloadedBytes: downloadedBytes, totalBytes: totalBytes))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
-                    Button {
-                        localModelManager.cancelDownload(model)
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel(NSLocalizedString("CANCEL"))
-                }
-            case let .downloaded(diskBytes):
-                HStack(spacing: 8) {
-                    Text(ByteCountFormatter.string(fromByteCount: diskBytes, countStyle: .file))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if selectedLocalModel == model {
-                        Button {
-                            selectLocalModel(model)
-                        } label: {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.tint)
-                        }
-                        .buttonStyle(.borderless)
-                    } else {
-                        Button(NSLocalizedString("TRANSLATION_USE_MODEL", comment: "Use")) {
-                            selectLocalModel(model)
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                    Button(role: .destructive) {
-                        localModelManager.delete(model)
-                    } label: {
-                        Image(systemName: "trash")
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel(NSLocalizedString("DELETE"))
-                }
-            case .failed:
-                Button(NSLocalizedString("RETRY")) {
-                    localModelManager.startDownload(model)
-                }
-                .buttonStyle(.borderless)
-        }
-    }
-
-    private var localModelErrorText: String? {
-        let messages = LocalLLMModel.allCases.compactMap { model -> String? in
-            guard case let .failed(error) = localModelManager.states[model] else { return nil }
-            return "\(model.displayName): \(error)"
-        }
-        return messages.isEmpty ? nil : messages.joined(separator: "\n")
-    }
-
-    private func downloadProgressLabel(downloadedBytes: Int64, totalBytes: Int64) -> String {
-        let downloaded = ByteCountFormatter.string(fromByteCount: downloadedBytes, countStyle: .file)
-        let total = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
-        return "\(downloaded) / \(total)"
-    }
-
-    private func selectLocalModel(_ model: LocalLLMModel) {
-        AppSettings.translation.localModel.set(model)
-        AppSettings.translation.engine.set(.localLLM)
-        selectedLocalModel = model
-        NotificationCenter.default.post(name: .translationSettingsChanged, object: nil)
     }
 
     private var offlinePacksSection: some View {
@@ -341,9 +216,11 @@ struct TranslationSettingsDetailView: View {
 
     @MainActor
     private func refreshStatus() async {
-        localModelManager.refreshStatesFromDisk()
-        selectedLocalModel = AppSettings.translation.localModel.get()
+        LlamaCPPModelManager.shared.refreshStatesFromDisk()
         await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                _ = await RemoteLLMServerManager.shared.refreshModels()
+            }
             group.addTask {
                 let status = await ComicTranslationCapabilities.appleIntelligenceStatusAsync()
                 await MainActor.run {
@@ -362,5 +239,175 @@ struct TranslationSettingsDetailView: View {
     @MainActor
     private func refreshCacheStats() async {
         cacheStats = await ComicTranslationCache.shared.stats()
+    }
+}
+
+@available(iOS 18.0, *)
+private struct RemoteLLMServerSectionView: View {
+    @ObservedObject private var serverManager = RemoteLLMServerManager.shared
+
+    @State private var serverURL = AppSettings.translation.remoteURL.get()
+    @State private var modelName = AppSettings.translation.remoteModel.get()
+    @State private var apiKey = AppSettings.translation.remoteAPIKey.get()
+    @State private var selectedEngine = AppSettings.translation.engine.get()
+    @State private var didEditFields = false
+
+    var body: some View {
+        Section {
+            HStack(spacing: 12) {
+                Text(NSLocalizedString("TRANSLATION_REMOTE_SERVER_URL"))
+                Spacer()
+                TextField("http://192.168.50.77:11434", text: $serverURL)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .multilineTextAlignment(.trailing)
+                    .foregroundStyle(.secondary)
+                    .onSubmit {
+                        commitAndNotify()
+                        Task {
+                            await serverManager.refreshModels(serverURL: serverURL, apiKey: apiKey)
+                        }
+                    }
+            }
+            .onChange(of: serverURL) { newValue in
+                AppSettings.translation.remoteURL.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines))
+                didEditFields = true
+            }
+
+            HStack(spacing: 12) {
+                Text(NSLocalizedString("TRANSLATION_REMOTE_MODEL_NAME"))
+                Spacer()
+                TextField("glm-4.7-flash:latest", text: $modelName)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .multilineTextAlignment(.trailing)
+                    .foregroundStyle(.secondary)
+                    .onSubmit {
+                        commitAndNotify()
+                    }
+            }
+            .onChange(of: modelName) { newValue in
+                AppSettings.translation.remoteModel.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines))
+                didEditFields = true
+            }
+
+            HStack(spacing: 12) {
+                Text(NSLocalizedString("TRANSLATION_REMOTE_API_KEY"))
+                Spacer()
+                SecureField("Optional", text: $apiKey)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .multilineTextAlignment(.trailing)
+                    .foregroundStyle(.secondary)
+                    .onSubmit {
+                        commitAndNotify()
+                    }
+            }
+            .onChange(of: apiKey) { newValue in
+                AppSettings.translation.remoteAPIKey.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines))
+                didEditFields = true
+            }
+
+            Button {
+                commitAndNotify()
+                Task {
+                    await serverManager.refreshModels(serverURL: serverURL, apiKey: apiKey)
+                }
+            } label: {
+                HStack {
+                    Text(NSLocalizedString("TRANSLATION_REMOTE_REFRESH_MODELS"))
+                    Spacer()
+                    if serverManager.isRefreshing {
+                        ProgressView()
+                    } else if let isReachable = serverManager.isReachable {
+                        if isReachable {
+                            Text(
+                                String(
+                                    format: NSLocalizedString("TRANSLATION_REMOTE_CONNECTED_FORMAT"),
+                                    Int32(clamping: serverManager.availableModels.count)
+                                )
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                        } else {
+                            Text(NSLocalizedString("TRANSLATION_REMOTE_OFFLINE"))
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+            }
+            .disabled(serverManager.isRefreshing)
+
+            ForEach(serverManager.availableModels) { model in
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.name)
+                        if let subtitle = model.subtitle {
+                            Text(subtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    if selectedEngine == .remoteLLM && trimmedModelName == model.name {
+                        Button {
+                            selectRemoteModel(model.name)
+                        } label: {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.tint)
+                        }
+                        .buttonStyle(.borderless)
+                    } else {
+                        Button(NSLocalizedString("TRANSLATION_USE_MODEL")) {
+                            selectRemoteModel(model.name)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+        } header: {
+            Text(NSLocalizedString("TRANSLATION_REMOTE_SERVER"))
+        } footer: {
+            if let lastError = serverManager.lastError {
+                Text(lastError)
+                    .foregroundStyle(.red)
+            }
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(for: .translationSettingsChanged)
+                .receive(on: DispatchQueue.main)
+        ) { _ in
+            selectedEngine = AppSettings.translation.engine.get()
+            serverURL = AppSettings.translation.remoteURL.get()
+            modelName = AppSettings.translation.remoteModel.get()
+            apiKey = AppSettings.translation.remoteAPIKey.get()
+        }
+        .onDisappear {
+            if didEditFields {
+                commitAndNotify()
+            }
+        }
+    }
+
+    private var trimmedModelName: String {
+        modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func commitAndNotify() {
+        didEditFields = false
+        AppSettings.translation.remoteURL.set(serverURL.trimmingCharacters(in: .whitespacesAndNewlines))
+        AppSettings.translation.remoteModel.set(trimmedModelName)
+        AppSettings.translation.remoteAPIKey.set(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
+        NotificationCenter.default.post(name: .translationSettingsChanged, object: nil)
+    }
+
+    private func selectRemoteModel(_ name: String) {
+        modelName = name
+        AppSettings.translation.remoteModel.set(name)
+        AppSettings.translation.engine.set(.remoteLLM)
+        selectedEngine = .remoteLLM
+        NotificationCenter.default.post(name: .translationSettingsChanged, object: nil)
     }
 }

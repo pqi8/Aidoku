@@ -13,6 +13,9 @@ struct TranslationSettings: Sendable {
             enable,
             engine,
             localModel,
+            remoteURL,
+            remoteModel,
+            remoteAPIKey,
             skipEnglishChapters,
             overlayOpacity,
             fontScale,
@@ -29,11 +32,28 @@ struct TranslationSettings: Sendable {
     })
     let engine = SettingsKey<TranslationEngineMode>("Translation.engine", default: .automatic)
     let localModel = SettingsKey<LocalLLMModel>("Translation.localModel", default: .exaone4_1_2B_Q4)
+    let remoteURL = SettingsKey<String>("Translation.remoteURL", default: "http://192.168.50.77:11434")
+    let remoteModel = SettingsKey<String>("Translation.remoteModel", default: "glm-4.7-flash:latest")
+    let remoteAPIKey = SettingsKey<String>("Translation.remoteAPIKey", default: "")
     let skipEnglishChapters = SettingsKey<Bool>("Translation.skipEnglishChapters", default: false)
     let overlayOpacity = SettingsKey<Double>("Translation.overlayOpacity", default: 0.96)
     let fontScale = SettingsKey<Double>("Translation.fontScale", default: 1)
     let overlayPadding = SettingsKey<Double>("Translation.overlayPadding", default: 4)
     let showStatusIndicator = SettingsKey<Bool>("Translation.showStatusIndicator", default: true)
+
+    var activeEngineSignature: String {
+        let currentEngine = engine.get()
+        switch currentEngine {
+            case .localLLM:
+                return "localLLM|\(localModel.get().rawValue)"
+            case .remoteLLM:
+                let url = remoteURL.get().trimmingCharacters(in: .whitespacesAndNewlines)
+                let model = remoteModel.get().trimmingCharacters(in: .whitespacesAndNewlines)
+                return "remoteLLM|\(url)|\(model)"
+            case .automatic, .appleIntelligence, .appleTranslation:
+                return currentEngine.rawValue
+        }
+    }
 
     func isTranslationActive(forLanguage language: String?, sessionOverride: Bool?) -> Bool {
         guard #available(iOS 18.0, *) else { return false }

@@ -378,6 +378,15 @@ actor ComicTranslationService {
                 return (fallbackEngine, nil)
             case .localLLM:
                 return (LlamaCPPTranslationEngine(model: AppSettings.translation.localModel.get()), nil)
+            case .remoteLLM:
+                return (
+                    RemoteLLMTranslationEngine(
+                        serverURL: AppSettings.translation.remoteURL.get(),
+                        modelName: AppSettings.translation.remoteModel.get(),
+                        apiKey: AppSettings.translation.remoteAPIKey.get()
+                    ),
+                    nil
+                )
             case .appleIntelligence:
                 #if canImport(FoundationModels)
                 if #available(iOS 26.0, *) {

@@ -1401,4 +1401,141 @@ private struct MockTranslationEngine: ComicTranslationEngine {
             }
         }
     }
+
+    @Test("RemoteLLMClient builds Ollama and OpenAI requests, parses model lists, and extracts chat responses")
+    func remoteLLMClientAndEngine() throws {
+        #expect(RemoteLLMClient.normalizedBaseURL(" 192.168.50.77:11434/ ") == "http://192.168.50.77:11434")
+        #expect(RemoteLLMClient.apiStyle(for: "http://192.168.50.77:11434") == .ollama)
+        #expect(RemoteLLMClient.apiStyle(for: "http://192.168.50.77:11434/v1/") == .openAICompatible)
+
+        let ollamaReq = try RemoteLLMClient.buildChatRequest(
+            baseURL: "192.168.50.77:11434/",
+            model: "glm-4.7-flash:latest",
+            systemPrompt: "Translate Korean to English.",
+            userPrompt: "1. 안녕"
+        )
+        #expect(ollamaReq.url?.absoluteString == "http://192.168.50.77:11434/api/chat")
+        let ollamaBodyData = try #require(ollamaReq.httpBody)
+        let ollamaBody = try #require(try JSONSerialization.jsonObject(with: ollamaBodyData) as? [String: Any])
+        #expect(ollamaBody["model"] as? String == "glm-4.7-flash:latest")
+        #expect(ollamaBody["stream"] as? Bool == false)
+        #expect(ollamaBody["think"] as? Bool == false)
+        #expect(ollamaBody["keep_alive"] as? String == "15m")
+
+        let openAIReq = try RemoteLLMClient.buildChatRequest(
+            baseURL: "https://example.com/v1",
+            model: "qwen3.6:27b",
+            apiKey: "secret-key",
+            systemPrompt: "Translate Korean to English.",
+            userPrompt: "1. 안녕"
+        )
+        #expect(openAIReq.url?.absoluteString == "https://example.com/v1/chat/completions")
+        #expect(openAIReq.value(forHTTPHeaderField: "Authorization") == "Bearer secret-key")
+
+        let ollamaTagsJSON = """
+        {
+          "models": [
+            { "name": "nomic-embed-text:v1.5", "size": 274000000, "details": { "parameter_size": "137M" } },
+            { "name": "glm-4.7-flash:latest", "size": 19000000000, "details": { "parameter_size": "29.9B" } },
+            { "name": "gemma4:31b", "size": 19500000000, "details": { "parameter_size": "31.3B" } }
+          ]
+        }
+        """
+        let parsedOllama = RemoteLLMClient.parseModelsResponse(from: Data(ollamaTagsJSON.utf8))
+        #expect(parsedOllama.map(\.name) == ["glm-4.7-flash:latest", "gemma4:31b"])
+        #expect(parsedOllama.first?.parameterSize == "29.9B")
+        #expect(parsedOllama.first?.sizeBytes == 19_000_000_000)
+
+        let openAIModelsJSON = """
+        { "data": [ { "id": "text-embedding-3-small" }, { "id": "qwen3.6:27b" } ] }
+        """
+        let parsedOpenAI = RemoteLLMClient.parseModelsResponse(from: Data(openAIModelsJSON.utf8))
+        #expect(parsedOpenAI.map(\.name) == ["qwen3.6:27b"])
+
+        let ollamaChatJSON = #"{"message":{"role":"assistant","content":"1. Hey!"}}"#
+        #expect(
+            try RemoteLLMClient.extractChatContent(from: Data(ollamaChatJSON.utf8), style: .ollama) == "1. Hey!"
+        )
+
+        let openAIChatJSON = #"{"choices":[{"message":{"content":"1. Hi there!"}}]}"#
+        #expect(
+            try RemoteLLMClient.extractChatContent(from: Data(openAIChatJSON.utf8), style: .openAICompatible) == "1. Hi there!"
+        )
+
+        let errorJSON = #"{"error":{"message":"model not found"}}"#
+        #expect(throws: ComicTranslationError.self) {
+            _ = try RemoteLLMClient.extractChatContent(from: Data(errorJSON.utf8), style: .ollama)
+        }
+
+        let glmEngine = RemoteLLMTranslationEngine(
+            serverURL: "http://192.168.50.77:11434",
+            modelName: "glm-4.7-flash:latest",
+            apiKey: ""
+        )
+        let qwenEngine = RemoteLLMTranslationEngine(
+            serverURL: "http://192.168.50.77:11434",
+            modelName: "qwen3.6:27b",
+            apiKey: ""
+        )
+        #expect(glmEngine.id != qwenEngine.id)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RemoteLLMClientTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let service = ComicTranslationService(
+            cache: ComicTranslationCache(directoryURL: tempDir),
+            languageLock: ComicChapterLanguageLock()
+        )
+        let configuredRemote = RemoteLLMTranslationEngine()
+        let expectedRemoteKey = ComicTranslationCache.makeCacheKey(
+            pageIdentifier: "src|ch42|0|p0",
+            engineId: configuredRemote.id
+        )
+        #expect(service.cacheKey(for: "src|ch42|0|p0", mode: .remoteLLM) == expectedRemoteKey)
+    }
+
+    @Test("LlamaCPPModelManager deletes individual models, all models, and orphaned files")
+    @MainActor
+    func localModelManagerDeletion() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LocalModelManagerDeletion-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let modelA = LocalLLMModel.exaone4_1_2B_Q4
+        let modelB = LocalLLMModel.hyMT2_1_8B_Q4
+        let payloadA = Data(repeating: 0x41, count: 128)
+        let payloadB = Data(repeating: 0x42, count: 256)
+        let orphanURL = tempDir.appendingPathComponent("stale-model.gguf", isDirectory: false)
+
+        try payloadA.write(to: LlamaCPPModelManager.modelFileURL(for: modelA, in: tempDir))
+        try payloadB.write(to: LlamaCPPModelManager.modelFileURL(for: modelB, in: tempDir))
+        try Data(repeating: 0x43, count: 64).write(to: orphanURL)
+
+        let manager = LlamaCPPModelManager(storageDirectory: tempDir, minimumValidBytes: 16)
+        #expect(manager.downloadedModels == [modelA, modelB])
+        #expect(manager.diskBytes(for: modelA) == 128)
+        #expect(manager.diskBytes(for: modelB) == 256)
+        #expect(manager.totalDownloadedBytes == 384)
+        #expect(manager.isDownloaded(modelA))
+        #expect(manager.isDownloaded(modelB))
+
+        manager.delete(modelA)
+        #expect(!FileManager.default.fileExists(atPath: manager.modelFileURL(for: modelA).path))
+        #expect(manager.states[modelA] == .notDownloaded)
+        #expect(manager.downloadedModels == [modelB])
+        #expect(manager.totalDownloadedBytes == 256)
+        #expect(!manager.isDownloaded(modelA))
+        #expect(manager.isDownloaded(modelB))
+
+        manager.deleteAll()
+        #expect(!FileManager.default.fileExists(atPath: manager.modelFileURL(for: modelB).path))
+        #expect(!FileManager.default.fileExists(atPath: orphanURL.path))
+        #expect(manager.downloadedModels.isEmpty)
+        #expect(manager.totalDownloadedBytes == 0)
+        for model in LocalLLMModel.allCases {
+            #expect(manager.states[model] == .notDownloaded)
+        }
+    }
 }

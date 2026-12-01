@@ -59,10 +59,8 @@ class ReaderPageView: UIView {
     private var translationGeneration = 0
     private let translationOverlayContainerView = TranslationOverlayContainerView()
     private let translationOverlayController = TranslationOverlayController()
-    private var lastTranslatedEngineMode: TranslationEngineMode?
-    private var lastTranslatedLocalModel: LocalLLMModel?
-    private var activeTranslationEngineMode: TranslationEngineMode?
-    private var activeTranslationLocalModel: LocalLLMModel?
+    private var lastTranslatedEngineSignature: String?
+    private var activeTranslationEngineSignature: String?
     private(set) var currentComicTranslationState: PageTranslationState?
     var isComicTranslationActive = false
     var onComicTranslationStateChange: ((PageTranslationState) -> Void)?
@@ -719,9 +717,8 @@ extension ReaderPageView {
         isComicTranslationActive = active
         if active {
             translationOverlayController.setVisible(true, animated: true)
-            let mode = AppSettings.translation.engine.get()
-            let localModel = AppSettings.translation.localModel.get()
-            if lastTranslatedEngineMode != mode || (mode == .localLLM && lastTranslatedLocalModel != localModel) {
+            let signature = AppSettings.translation.activeEngineSignature
+            if lastTranslatedEngineSignature != signature {
                 scheduleComicTranslation(force: false)
             }
         } else {
@@ -735,8 +732,7 @@ extension ReaderPageView {
             clearComicTranslation()
             return
         }
-        lastTranslatedEngineMode = nil
-        lastTranslatedLocalModel = nil
+        lastTranslatedEngineSignature = nil
         if force {
             translationOverlayController.clear()
         }
@@ -755,12 +751,10 @@ extension ReaderPageView {
         translationGeneration += 1
         translationTask?.cancel()
         translationTask = nil
-        activeTranslationEngineMode = nil
-        activeTranslationLocalModel = nil
+        activeTranslationEngineSignature = nil
         translationOverlayController.setTranslating(false)
         if clearOverlay {
-            lastTranslatedEngineMode = nil
-            lastTranslatedLocalModel = nil
+            lastTranslatedEngineSignature = nil
             currentComicTranslationState = nil
             translationOverlayController.clear()
         }
@@ -777,15 +771,11 @@ extension ReaderPageView {
         }
 
         let mode = AppSettings.translation.engine.get()
-        let localModel = AppSettings.translation.localModel.get()
-        let sameActiveRequest = activeTranslationEngineMode == mode
-            && (mode != .localLLM || activeTranslationLocalModel == localModel)
-        if !force, translationTask != nil, sameActiveRequest {
+        let signature = AppSettings.translation.activeEngineSignature
+        if !force, translationTask != nil, activeTranslationEngineSignature == signature {
             return
         }
-        let sameTranslatedResult = lastTranslatedEngineMode == mode
-            && (mode != .localLLM || lastTranslatedLocalModel == localModel)
-        if !force, sameTranslatedResult, translationTask == nil {
+        if !force, lastTranslatedEngineSignature == signature, translationTask == nil {
             translationOverlayController.setVisible(true, animated: false)
             return
         }
@@ -794,8 +784,7 @@ extension ReaderPageView {
         let generation = translationGeneration
         translationTask?.cancel()
         translationTask = nil
-        activeTranslationEngineMode = mode
-        activeTranslationLocalModel = mode == .localLLM ? localModel : nil
+        activeTranslationEngineSignature = signature
 
         let chapterIdentifier = currentPage.map { "\($0.sourceId)|\($0.chapterId)" }
         let context = PageTranslationContext(
@@ -815,8 +804,7 @@ extension ReaderPageView {
             guard let self, generation == self.translationGeneration else { return }
             self.handleComicTranslationState(
                 state,
-                mode: mode,
-                localModel: localModel,
+                engineSignature: signature,
                 imageSize: image.size
             )
         }
@@ -824,8 +812,7 @@ extension ReaderPageView {
 
     private func handleComicTranslationState(
         _ state: PageTranslationState,
-        mode: TranslationEngineMode,
-        localModel: LocalLLMModel,
+        engineSignature: String,
         imageSize: CGSize
     ) {
         currentComicTranslationState = state
@@ -838,12 +825,10 @@ extension ReaderPageView {
                 onComicTranslationStateChange?(state)
             case let .translated(result):
                 translationTask = nil
-                activeTranslationEngineMode = nil
-                activeTranslationLocalModel = nil
+                activeTranslationEngineSignature = nil
                 translationOverlayController.setTranslating(false)
                 guard let currentImage = imageView.image else { return }
-                lastTranslatedEngineMode = mode
-                lastTranslatedLocalModel = mode == .localLLM ? localModel : nil
+                lastTranslatedEngineSignature = engineSignature
                 translationOverlayController.setVisible(isComicTranslationActive, animated: false)
                 translationOverlayController.render(
                     bubbles: result.bubbles,
@@ -853,8 +838,7 @@ extension ReaderPageView {
                 onComicTranslationStateChange?(state)
             case .needsLanguagePack, .needsLocalModel, .failed:
                 translationTask = nil
-                activeTranslationEngineMode = nil
-                activeTranslationLocalModel = nil
+                activeTranslationEngineSignature = nil
                 translationOverlayController.setTranslating(false)
                 onComicTranslationStateChange?(state)
         }

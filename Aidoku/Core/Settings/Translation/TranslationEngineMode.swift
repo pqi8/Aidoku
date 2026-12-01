@@ -12,6 +12,7 @@ enum TranslationEngineMode: String, CaseIterable, SettingsValue, Sendable {
     case appleIntelligence
     case appleTranslation
     case localLLM
+    case remoteLLM
 
     var title: String {
         switch self {
@@ -19,6 +20,7 @@ enum TranslationEngineMode: String, CaseIterable, SettingsValue, Sendable {
             case .appleIntelligence: NSLocalizedString("TRANSLATION_ENGINE_APPLE_INTELLIGENCE")
             case .appleTranslation: NSLocalizedString("TRANSLATION_ENGINE_APPLE_TRANSLATE")
             case .localLLM: NSLocalizedString("TRANSLATION_ENGINE_LOCAL_LLM")
+            case .remoteLLM: NSLocalizedString("TRANSLATION_ENGINE_REMOTE_LLM")
         }
     }
 }
