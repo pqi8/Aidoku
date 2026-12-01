@@ -522,8 +522,16 @@ actor LlamaCPPRuntime {
         systemPrompt: String,
         userPrompt: String,
         maxTokens: Int = 512,
-        temperature: Float = 0.2,
-        stopSequences: [String] = ["[|endofturn|]", "<|im_end|>", "<|endoftext|>", "<|eos|>"]
+        temperature: Float = 0,
+        stopSequences: [String] = [
+            "[|endofturn|]",
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<|eos|>",
+            "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}2\u{FF5C}>",
+            "<\u{FF5C}hy_EOT\u{FF5C}>",
+            "<\u{FF5C}hy_end\u{2581}of\u{2581}sentence\u{FF5C}>"
+        ]
     ) async throws -> String {
         try Task.checkCancellation()
 
@@ -548,7 +556,11 @@ actor LlamaCPPRuntime {
             systemPrompt: systemPrompt,
             userPrompt: userPrompt
         )
-        let promptTokens = Self.tokenize(prompt: prompt, vocab: session.vocab)
+        let promptTokens = Self.tokenize(
+            prompt: prompt,
+            vocab: session.vocab,
+            addSpecial: model.chatFormat != .hyMT2
+        )
         guard !promptTokens.isEmpty else {
             throw ComicTranslationError.translationFailed("Local prompt tokenization produced no tokens.")
         }
@@ -815,8 +827,12 @@ actor LlamaCPPRuntime {
 
         return Self.decodeUTF8(generatedBytes)
     }
+    #endif
+}
 
-    private static func decodeUTF8(_ bytes: [UInt8]) -> String {
+#if canImport(llama)
+private extension LlamaCPPRuntime {
+    static func decodeUTF8(_ bytes: [UInt8]) -> String {
         guard !bytes.isEmpty else { return "" }
         if let exact = String(bytes: bytes, encoding: .utf8) {
             return exact
@@ -829,7 +845,7 @@ actor LlamaCPPRuntime {
         return String(bytes: bytes.filter { $0 < 0x80 }, encoding: .utf8) ?? ""
     }
 
-    private static func formatPrompt(
+    static func formatPrompt(
         model: LocalLLMModel,
         modelPtr: OpaquePointer,
         systemPrompt: String,
@@ -837,12 +853,28 @@ actor LlamaCPPRuntime {
     ) -> String {
         switch model.chatFormat {
             case .exaone4:
-                "[|system|]\n\(systemPrompt)[|endofturn|]\n"
-                    + "[|user|]\n\(userPrompt)[|endofturn|]\n"
-                    + "[|assistant|]\n<think>\n\n</think>\n\n"
+                if systemPrompt.isEmpty {
+                    "[|user|]\n\(userPrompt)[|endofturn|]\n"
+                        + "[|assistant|]\n<think>\n\n</think>\n\n"
+                } else {
+                    "[|system|]\n\(systemPrompt)[|endofturn|]\n"
+                        + "[|user|]\n\(userPrompt)[|endofturn|]\n"
+                        + "[|assistant|]\n<think>\n\n</think>\n\n"
+                }
             case .exaone35:
                 "[|system|]\(systemPrompt)[|endofturn|]\n"
                     + "[|user|]\(userPrompt)\n[|assistant|]"
+            case .hyMT2:
+                if systemPrompt.isEmpty {
+                    "<\u{FF5C}hy_begin\u{2581}of\u{2581}sentence\u{FF5C}>"
+                        + "<\u{FF5C}hy_User\u{FF5C}>\(userPrompt)"
+                        + "<\u{FF5C}hy_Assistant\u{FF5C}>"
+                } else {
+                    "<\u{FF5C}hy_begin\u{2581}of\u{2581}sentence\u{FF5C}>\(systemPrompt)"
+                        + "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}3\u{FF5C}>"
+                        + "<\u{FF5C}hy_User\u{FF5C}>\(userPrompt)"
+                        + "<\u{FF5C}hy_Assistant\u{FF5C}>"
+                }
             case .modelTemplate:
                 applyModelChatTemplate(
                     modelPtr: modelPtr,
@@ -854,7 +886,7 @@ actor LlamaCPPRuntime {
         }
     }
 
-    private static func applyModelChatTemplate(
+    static func applyModelChatTemplate(
         modelPtr: OpaquePointer,
         systemPrompt: String,
         userPrompt: String
@@ -909,7 +941,11 @@ actor LlamaCPPRuntime {
         }
     }
 
-    private static func tokenize(prompt: String, vocab: OpaquePointer) -> [llama_token] {
+    static func tokenize(
+        prompt: String,
+        vocab: OpaquePointer,
+        addSpecial: Bool = true
+    ) -> [llama_token] {
         let utf8Count = Int32(prompt.utf8.count)
         return prompt.withCString { cPrompt in
             var buffer = [llama_token](repeating: 0, count: max(64, Int(utf8Count) + 16))
@@ -919,7 +955,7 @@ actor LlamaCPPRuntime {
                 utf8Count,
                 &buffer,
                 Int32(buffer.count),
-                true,
+                addSpecial,
                 true
             )
             if count < 0 {
@@ -930,7 +966,7 @@ actor LlamaCPPRuntime {
                     utf8Count,
                     &buffer,
                     Int32(buffer.count),
-                    true,
+                    addSpecial,
                     true
                 )
             }
@@ -938,5 +974,5 @@ actor LlamaCPPRuntime {
             return Array(buffer.prefix(Int(count)))
         }
     }
-    #endif
 }
+#endif

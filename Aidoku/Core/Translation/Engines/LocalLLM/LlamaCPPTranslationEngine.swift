@@ -58,7 +58,8 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
         let resolvedSource = ComicSourceLanguage.from(localeLanguage: sourceLanguage) ?? .korean
         let instructions = Self.buildInstructions(
             sourceLanguage: resolvedSource,
-            targetLanguage: targetLanguage
+            targetLanguage: targetLanguage,
+            model: model
         )
 
         var results: [String] = []
@@ -78,7 +79,14 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
                 previousLines: rollingContext
             )
             results.append(contentsOf: chunkTranslations)
-            rollingContext = Array((rollingContext + chunkTranslations).suffix(Self.maxContextLines))
+            let validContextLines = chunkTranslations.filter {
+                !Self.containsUntranslatedSourceScript(
+                    $0,
+                    sourceLanguage: resolvedSource,
+                    targetLanguage: targetLanguage
+                )
+            }
+            rollingContext = Array((rollingContext + validContextLines).suffix(Self.maxContextLines))
         }
 
         return results
@@ -100,12 +108,44 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
             cleaned = closingThinkRegex.stringByReplacingMatches(in: cleaned, range: range, withTemplate: "")
         }
 
-        for token in ["[|endofturn|]", "<|im_end|>", "<|endoftext|>", "<|eos|>"] {
+        let stopTokens = [
+            "[|endofturn|]",
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<|eos|>",
+            "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}2\u{FF5C}>",
+            "<\u{FF5C}hy_EOT\u{FF5C}>",
+            "<\u{FF5C}hy_end\u{2581}of\u{2581}sentence\u{FF5C}>",
+            "<\u{FF5C}hy_begin\u{2581}of\u{2581}sentence\u{FF5C}>",
+            "<\u{FF5C}hy_Assistant\u{FF5C}>"
+        ]
+        for token in stopTokens {
             cleaned = cleaned.replacingOccurrences(of: token, with: "")
         }
 
         cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         return stripEnclosingQuotes(cleaned)
+    }
+
+    static func containsUntranslatedSourceScript(
+        _ text: String,
+        sourceLanguage: ComicSourceLanguage,
+        targetLanguage: Locale.Language
+    ) -> Bool {
+        guard targetLanguage.minimalIdentifier.lowercased().hasPrefix("en") else {
+            return false
+        }
+        switch sourceLanguage {
+            case .korean:
+                return ComicLanguageDetector.containsHangul(text)
+            case .japanese:
+                return ComicLanguageDetector.containsJapaneseKana(text)
+                    || ComicLanguageDetector.containsCJKIdeographs(text)
+            case .chineseSimplified, .chineseTraditional:
+                return ComicLanguageDetector.containsCJKIdeographs(text)
+            case .spanish:
+                return false
+        }
     }
 
     static func parseBatchResponse(_ raw: String, expectedCount: Int) -> [String]? {
@@ -172,27 +212,16 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
 
     static func buildInstructions(
         sourceLanguage: ComicSourceLanguage,
-        targetLanguage: Locale.Language
+        targetLanguage: Locale.Language,
+        model: LocalLLMModel = .exaone4_1_2B_Q4
     ) -> String {
-        let targetName = targetLanguageDisplayName(for: targetLanguage)
-        let languageGuidance = switch sourceLanguage {
-            case .korean:
-                "Respect Korean honorifics, speech levels, slang, and omitted subjects by inferring natural speaker relationships."
-            case .japanese:
-                "Resolve omitted Japanese subjects, sentence-ending particles, and sound effects into natural comic phrasing."
-            case .chineseSimplified, .chineseTraditional:
-                "Translate Chinese colloquial phrasing, idioms, and conversational particles into natural, idiomatic dialogue."
-            case .spanish:
-                "Preserve Spanish informal speech, idioms, and omitted subject pronouns naturally."
+        if model.chatFormat == .hyMT2 {
+            return ""
         }
-
-        return [
-            "You are translating \(sourceLanguage.displayName) comic/manga/manhwa/webtoon speech bubbles "
-                + "into natural, concise \(targetName) comic dialogue that fits comfortably inside speech bubbles.",
-            languageGuidance,
-            "Output ONLY the numbered translations matching the input count (e.g. '1. ...' through 'N. ...'). "
-                + "Do not add explanations, notes, or romanization."
-        ].joined(separator: "\n")
+        let targetName = targetLanguageDisplayName(for: targetLanguage)
+        return "You are a professional \(sourceLanguage.displayName)-to-\(targetName) comic translator. "
+            + "Translate accurately into natural, concise \(targetName) speech bubble dialogue. "
+            + "Never output \(sourceLanguage.displayName), notes, or explanations."
     }
 
     private func translateChunk(
@@ -202,7 +231,22 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
         instructions: String,
         previousLines: [String]
     ) async throws -> [String] {
-        let prompt = Self.buildBatchPrompt(bubbles: chunk, previousLines: previousLines)
+        guard chunk.count > 1 else {
+            return try await translateIndividually(
+                chunk,
+                sourceLanguage: sourceLanguage,
+                targetLanguage: targetLanguage,
+                previousLines: previousLines
+            )
+        }
+
+        let prompt = Self.buildBatchPrompt(
+            bubbles: chunk,
+            previousLines: previousLines,
+            sourceLanguage: sourceLanguage,
+            targetLanguage: targetLanguage,
+            chatFormat: model.chatFormat
+        )
 
         do {
             let response = try await LlamaCPPRuntime.shared.generate(
@@ -210,16 +254,18 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
                 systemPrompt: instructions,
                 userPrompt: prompt,
                 maxTokens: 512,
-                temperature: 0.2
+                temperature: 0
             )
-            if let parsed = Self.parseBatchResponse(response, expectedCount: chunk.count) {
+            if let parsed = Self.parseBatchResponse(response, expectedCount: chunk.count),
+               parsed.allSatisfy({
+                   !Self.containsUntranslatedSourceScript(
+                       $0,
+                       sourceLanguage: sourceLanguage,
+                       targetLanguage: targetLanguage
+                   )
+               })
+            {
                 return parsed
-            }
-            if chunk.count == 1 {
-                let single = Self.cleanSingleTranslation(response)
-                if !single.isEmpty {
-                    return [single]
-                }
             }
         } catch is CancellationError {
             throw CancellationError()
@@ -228,20 +274,10 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
                 case .cancelled, .localModelNotDownloaded:
                     throw error
                 default:
-                    if chunk.count == 1 {
-                        throw error
-                    }
+                    break
             }
         } catch {
-            if chunk.count == 1 {
-                throw ComicTranslationError.translationFailed(error.localizedDescription)
-            }
-        }
-
-        guard chunk.count > 1 else {
-            throw ComicTranslationError.translationFailed(
-                "\(model.displayName) returned an empty or malformed comic translation."
-            )
+            // Fall back to bubble-by-bubble translation.
         }
 
         return try await translateIndividually(
@@ -259,11 +295,10 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
         previousLines: [String]
     ) async throws -> [String] {
         let targetName = Self.targetLanguageDisplayName(for: targetLanguage)
-        let singleInstructions = [
-            "You are translating a single \(sourceLanguage.displayName) comic/manga/manhwa/webtoon speech bubble "
-                + "into natural, concise \(targetName) comic dialogue that fits inside a speech bubble.",
-            "Output ONLY the single translated line. Do not add numbering, explanations, notes, or romanization."
-        ].joined(separator: "\n")
+        let singleInstructions = model.chatFormat == .hyMT2
+            ? ""
+            : "Translate \(sourceLanguage.displayName) into natural \(targetName). "
+                + "Output only the \(targetName) translation."
 
         var translated: [String?] = []
         translated.reserveCapacity(chunk.count)
@@ -273,27 +308,23 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
 
         for bubble in chunk {
             try Task.checkCancellation()
-            let prompt = Self.buildSinglePrompt(bubble: bubble, previousLines: rollingContext)
-
             do {
-                let response = try await LlamaCPPRuntime.shared.generate(
-                    model: model,
-                    systemPrompt: singleInstructions,
-                    userPrompt: prompt,
-                    maxTokens: 256,
-                    temperature: 0.2
-                )
-                let cleaned = Self.cleanSingleTranslation(response)
-                guard !cleaned.isEmpty else {
+                if let validTranslation = try await translateSingleBubble(
+                    bubble,
+                    sourceLanguage: sourceLanguage,
+                    targetLanguage: targetLanguage,
+                    singleInstructions: singleInstructions,
+                    rollingContext: rollingContext
+                ) {
+                    translated.append(validTranslation)
+                    succeededCount += 1
+                    rollingContext = Array((rollingContext + [validTranslation]).suffix(Self.maxContextLines))
+                } else {
                     translated.append(nil)
                     lastError = ComicTranslationError.translationFailed(
-                        "\(model.displayName) returned an empty comic bubble translation."
+                        "\(model.displayName) returned untranslated or empty \(sourceLanguage.displayName) text."
                     )
-                    continue
                 }
-                translated.append(cleaned)
-                succeededCount += 1
-                rollingContext = Array((rollingContext + [cleaned]).suffix(Self.maxContextLines))
             } catch is CancellationError {
                 throw CancellationError()
             } catch let error as ComicTranslationError {
@@ -312,7 +343,7 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
 
         guard succeededCount > 0 else {
             throw lastError ?? ComicTranslationError.translationFailed(
-                "\(model.displayName) failed to translate all bubbles in chunk."
+                "\(model.displayName) failed to translate \(sourceLanguage.displayName) into \(targetName)."
             )
         }
 
@@ -321,35 +352,140 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
         }
     }
 
-    private static func buildBatchPrompt(bubbles: [OCRTextBubble], previousLines: [String]) -> String {
+    private func translateSingleBubble(
+        _ bubble: OCRTextBubble,
+        sourceLanguage: ComicSourceLanguage,
+        targetLanguage: Locale.Language,
+        singleInstructions: String,
+        rollingContext: [String]
+    ) async throws -> String? {
+        let primaryPrompt = Self.buildSinglePrompt(
+            bubble: bubble,
+            previousLines: rollingContext,
+            sourceLanguage: sourceLanguage,
+            targetLanguage: targetLanguage,
+            chatFormat: model.chatFormat,
+            includeContext: true
+        )
+        let primaryResponse = try await LlamaCPPRuntime.shared.generate(
+            model: model,
+            systemPrompt: singleInstructions,
+            userPrompt: primaryPrompt,
+            maxTokens: 256,
+            temperature: 0
+        )
+        let cleaned = Self.cleanSingleTranslation(primaryResponse)
+        if !cleaned.isEmpty,
+           !Self.containsUntranslatedSourceScript(
+               cleaned,
+               sourceLanguage: sourceLanguage,
+               targetLanguage: targetLanguage
+           )
+        {
+            return cleaned
+        }
+
+        let targetName = Self.targetLanguageDisplayName(for: targetLanguage)
+        let retryPrompt = "Translate from \(sourceLanguage.displayName) to \(targetName):\n"
+            + Self.sanitizeLine(bubble.text)
+        let retryResponse = try await LlamaCPPRuntime.shared.generate(
+            model: model,
+            systemPrompt: "",
+            userPrompt: retryPrompt,
+            maxTokens: 256,
+            temperature: 0
+        )
+        let retryCleaned = Self.cleanSingleTranslation(retryResponse)
+        guard !retryCleaned.isEmpty,
+              !Self.containsUntranslatedSourceScript(
+                  retryCleaned,
+                  sourceLanguage: sourceLanguage,
+                  targetLanguage: targetLanguage
+              )
+        else {
+            return nil
+        }
+        return retryCleaned
+    }
+
+    static func buildBatchPrompt(
+        bubbles: [OCRTextBubble],
+        previousLines: [String],
+        sourceLanguage: ComicSourceLanguage = .korean,
+        targetLanguage: Locale.Language = Locale.Language(identifier: "en"),
+        chatFormat: LocalLLMModel.ChatFormat = .exaone4
+    ) -> String {
+        let targetName = targetLanguageDisplayName(for: targetLanguage)
         var sections: [String] = []
 
         if !previousLines.isEmpty {
             let contextBody = previousLines
                 .map { "- \(sanitizeLine($0))" }
                 .joined(separator: "\n")
-            sections.append("Previous dialogue for context:\n\(contextBody)")
+            if chatFormat == .hyMT2 {
+                sections.append("[Background Information]\n\(contextBody)")
+            } else {
+                sections.append("Previous translated lines for reference only (do NOT repeat them):\n\(contextBody)")
+            }
         }
 
         let numberedLines = bubbles.enumerated().map { index, bubble in
             "\(index + 1). \(sanitizeLine(bubble.text))"
         }.joined(separator: "\n")
-        sections.append("Translate these \(bubbles.count) comic bubbles in exact order:\n\(numberedLines)")
+        sections.append(
+            "Translate these \(bubbles.count) \(sourceLanguage.displayName) comic speech bubbles "
+                + "into natural \(targetName). Output ONLY the numbered \(targetName) translations "
+                + "(1. to \(bubbles.count).) with no \(sourceLanguage.displayName) text or explanations:\n"
+                + numberedLines
+        )
 
         return sections.joined(separator: "\n\n")
     }
 
-    private static func buildSinglePrompt(bubble: OCRTextBubble, previousLines: [String]) -> String {
-        var sections: [String] = []
+    static func buildSinglePrompt(
+        bubble: OCRTextBubble,
+        previousLines: [String],
+        sourceLanguage: ComicSourceLanguage = .korean,
+        targetLanguage: Locale.Language = Locale.Language(identifier: "en"),
+        chatFormat: LocalLLMModel.ChatFormat = .exaone4,
+        includeContext: Bool = true
+    ) -> String {
+        let targetName = targetLanguageDisplayName(for: targetLanguage)
+        let letterCount = bubble.text.unicodeScalars.reduce(0) { count, scalar in
+            count + (CharacterSet.letters.contains(scalar) ? 1 : 0)
+        }
+        let effectiveContext = (includeContext && !previousLines.isEmpty && letterCount > 8)
+            ? previousLines
+            : []
+        let sanitizedText = sanitizeLine(bubble.text)
 
-        if !previousLines.isEmpty {
-            let contextBody = previousLines
+        if chatFormat == .hyMT2 {
+            if effectiveContext.isEmpty {
+                return "Translate the following \(sourceLanguage.displayName) text into natural \(targetName). "
+                    + "Note that you should only output the translated result without any additional explanation:\n\n"
+                    + sanitizedText
+            }
+            let contextBody = effectiveContext
                 .map { "- \(sanitizeLine($0))" }
                 .joined(separator: "\n")
-            sections.append("Previous dialogue for context:\n\(contextBody)")
+            return "[Background Information]\n\(contextBody)\n\n"
+                + "Please translate the following \(sourceLanguage.displayName) comic line into natural \(targetName), "
+                + "taking the provided background information into consideration. "
+                + "Only output the translated result without any additional explanation.\n\n"
+                + "[Source Text]\n\(sanitizedText)"
         }
 
-        sections.append("Translate this single comic bubble:\n\(sanitizeLine(bubble.text))")
+        var sections: [String] = []
+        if !effectiveContext.isEmpty {
+            let contextBody = effectiveContext
+                .map { "- \(sanitizeLine($0))" }
+                .joined(separator: "\n")
+            sections.append("Previous translated lines for reference only (do NOT repeat them):\n\(contextBody)")
+        }
+        sections.append(
+            "Translate this \(sourceLanguage.displayName) line into natural \(targetName). "
+                + "Output ONLY the \(targetName) translation, nothing else:\n\(sanitizedText)"
+        )
         return sections.joined(separator: "\n\n")
     }
 

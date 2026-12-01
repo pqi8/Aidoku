@@ -246,21 +246,34 @@ final class ReaderTranslationCoordinator {
     }
 
     private func selectEngine(_ mode: TranslationEngineMode) {
+        let chapterKey = owner?.currentChapterIdentifier
         AppSettings.translation.engine.set(mode)
         lastEngineMode = mode
-        ensureActiveForMenuAction()
-        updateBarButtonAppearance()
-        (owner?.reader as? ReaderTranslationReader)?.refreshComicTranslation(force: false)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await ComicTranslationService.shared.clearChapterHistory(for: chapterKey)
+            self.ensureActiveForMenuAction()
+            self.updateBarButtonAppearance()
+            (self.owner?.reader as? ReaderTranslationReader)?.refreshComicTranslation(force: false)
+        }
     }
 
     private func selectLocalModel(_ model: LocalLLMModel) {
+        let chapterKey = owner?.currentChapterIdentifier
         AppSettings.translation.localModel.set(model)
         AppSettings.translation.engine.set(.localLLM)
         lastLocalModel = model
         lastEngineMode = .localLLM
-        ensureActiveForMenuAction()
-        updateBarButtonAppearance()
-        (owner?.reader as? ReaderTranslationReader)?.refreshComicTranslation(force: false)
+        if case .downloading = LlamaCPPModelManager.shared.states[model] {
+            showBanner(kind: .downloadingLocalModel(model))
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await ComicTranslationService.shared.clearChapterHistory(for: chapterKey)
+            self.ensureActiveForMenuAction()
+            self.updateBarButtonAppearance()
+            (self.owner?.reader as? ReaderTranslationReader)?.refreshComicTranslation(force: false)
+        }
     }
 
     private func selectSourceLanguageOverride(_ language: ComicSourceLanguage?) {

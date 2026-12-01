@@ -16,6 +16,7 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
     enum ChatFormat: Sendable {
         case exaone4
         case exaone35
+        case hyMT2
         case modelTemplate
     }
 
@@ -76,7 +77,7 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
         switch self {
             case .exaone4_1_2B_Q4, .exaone4_1_2B_Q8: .exaone4
             case .exaone35_2_4B_Q4: .exaone35
-            case .hyMT2_1_8B_Q4: .modelTemplate
+            case .hyMT2_1_8B_Q4: .hyMT2
         }
     }
 }

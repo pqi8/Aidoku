@@ -174,6 +174,7 @@ enum ComicLanguageDetector {
             }
         }
 
+        let hasSpanishHint = ComicSourceLanguage.from(chapterLanguage: chapterLanguageHint) == .spanish
         let isSpanishLatin = detectSpanishInLatinBubbles(
             latinBubbleTexts,
             chapterLanguageHint: chapterLanguageHint
@@ -186,8 +187,12 @@ enum ComicLanguageDetector {
             cjkTexts: cjkBubbleTexts,
             chapterLanguageHint: chapterLanguageHint
         )
+        let allowMixedSpanishOnCJKPage = hasSpanishHint
+            || cjkLanguage == nil
+            || totalLatin >= cjkWeight
+            || hasStrongSpanishDialogue(in: latinBubbleTexts, totalLatinLetters: totalLatin)
 
-        if isSpanishLatin {
+        if isSpanishLatin && allowMixedSpanishOnCJKPage {
             let perBubble = mapSpanishPageBubbles(analyzed: analyzed, cjkLanguage: cjkLanguage)
             let dominant: ComicSourceLanguage? = (totalLatin >= cjkWeight || cjkLanguage == nil)
                 ? .spanish
@@ -349,6 +354,19 @@ enum ComicLanguageDetector {
 
     private static func isSkippableBeforeSentenceCapital(_ character: Character) -> Bool {
         character.isWhitespace || sentenceOpeningWrappers.contains(character)
+    }
+
+    private static func hasStrongSpanishDialogue(
+        in latinBubbles: [String],
+        totalLatinLetters: Int
+    ) -> Bool {
+        if latinBubbles.contains(where: { containsSpanishDiacritics($0) }) {
+            return true
+        }
+        guard totalLatinLetters >= 12 else { return false }
+        return latinBubbles.contains { bubble in
+            bubble.split(whereSeparator: \.isWhitespace).count >= 2
+        }
     }
 
     private static func bestSpanishEnglishScores(

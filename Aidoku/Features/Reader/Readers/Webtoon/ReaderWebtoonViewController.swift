@@ -613,9 +613,7 @@ extension ReaderWebtoonViewController: ReaderTranslationReader {
     }
 
     func refreshComicTranslation(force: Bool) {
-        if !force {
-            comicTranslationRevision += 1
-        }
+        comicTranslationRevision += 1
         for case let cell as ReaderWebtoonPageNode in collectionNode.visibleNodes {
             cell.comicTranslationRevision = comicTranslationRevision
             cell.refreshComicTranslation(force: force)
@@ -1046,8 +1044,15 @@ extension ReaderWebtoonViewController: ASCollectionDelegate {
                 pageNode.refreshComicTranslation(force: false)
             }
             pageNode.reapplyComicTranslationAppearance()
-            if comicTranslationActive, case let .needsLanguagePack(language) = pageNode.currentComicTranslationState {
-                comicTranslationStateHandler?(.needsLanguagePack(language))
+            if comicTranslationActive, let state = pageNode.currentComicTranslationState {
+                switch state {
+                    case let .needsLanguagePack(language):
+                        comicTranslationStateHandler?(.needsLanguagePack(language))
+                    case let .needsLocalModel(model):
+                        comicTranslationStateHandler?(.needsLocalModel(model))
+                    default:
+                        break
+                }
             }
         }
     }

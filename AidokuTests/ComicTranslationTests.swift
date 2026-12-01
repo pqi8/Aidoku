@@ -154,6 +154,14 @@ import UIKit
         )
         #expect(englishWithJapaneseSFX.dominant == nil)
         #expect(englishWithJapaneseSFX.perBubble.isEmpty)
+
+        let koreanWithShortLatinSFX = ComicLanguageDetector.detectBubbleLanguages(
+            bubbles: ["네 비위 맞추면서 그렇게 열심히...", "DON", "야! 그런 얘기까지 왜...!"]
+        )
+        #expect(koreanWithShortLatinSFX.dominant == .korean)
+        #expect(koreanWithShortLatinSFX.perBubble[0] == .korean)
+        #expect(koreanWithShortLatinSFX.perBubble[1] == nil)
+        #expect(koreanWithShortLatinSFX.perBubble[2] == .korean)
     }
 
     @Test("Rejects English comic pages so English comics are not translated")
@@ -747,8 +755,8 @@ import UIKit
         #expect(afterClearStats.totalBytes == 0)
     }
 
-    @Test("makeCacheKey defaults to v4 auto-detected source language")
-    func cacheKeyDefaultsToAutoV4() {
+    @Test("makeCacheKey defaults to v5 auto-detected source language")
+    func cacheKeyDefaultsToAutoV5() {
         let defaultKey = ComicTranslationCache.makeCacheKey(
             pageIdentifier: "series/ch1/p1",
             engineId: "mock-engine"
@@ -764,12 +772,12 @@ import UIKit
             engineId: "mock-engine",
             sourceLanguage: "ko"
         )
-        let expectedV4Digest = SHA256.hash(data: Data("v4|auto|en|mock-engine|series/ch1/p1".utf8))
+        let expectedV5Digest = SHA256.hash(data: Data("v5|auto|en|mock-engine|series/ch1/p1".utf8))
             .map { String(format: "%02x", $0) }
             .joined()
 
         #expect(defaultKey == explicitAutoKey)
-        #expect(defaultKey == expectedV4Digest)
+        #expect(defaultKey == expectedV5Digest)
         #expect(defaultKey != explicitKoreanKey)
     }
 }
@@ -1221,6 +1229,86 @@ private struct MockTranslationEngine: ComicTranslationEngine {
         """
         #expect(LlamaCPPTranslationEngine.parseBatchResponse(json, expectedCount: 2) == ["First line", "Second line"])
         #expect(LlamaCPPTranslationEngine.parseBatchResponse("1. Only one line", expectedCount: 2) == nil)
+
+        let hyMTStopToken = "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}2\u{FF5C}>"
+        let strippedHyMT = LlamaCPPTranslationEngine.stripReasoningTags("Wait a second!\(hyMTStopToken)")
+        #expect(strippedHyMT == "Wait a second!")
+        #expect(LocalLLMModel.hyMT2_1_8B_Q4.chatFormat == .hyMT2)
+    }
+
+    @Test("LlamaCPPTranslationEngine validates untranslated scripts and embeds language names in prompts")
+    func llamaEngineValidationAndPrompting() {
+        let englishTarget = Locale.Language(identifier: "en")
+        #expect(
+            LlamaCPPTranslationEngine.containsUntranslatedSourceScript(
+                "100점으로 10억을 받아야 해.",
+                sourceLanguage: .korean,
+                targetLanguage: englishTarget
+            )
+        )
+        #expect(
+            LlamaCPPTranslationEngine.containsUntranslatedSourceScript(
+                "どうしたの？",
+                sourceLanguage: .japanese,
+                targetLanguage: englishTarget
+            )
+        )
+        #expect(
+            LlamaCPPTranslationEngine.containsUntranslatedSourceScript(
+                "你好世界",
+                sourceLanguage: .chineseSimplified,
+                targetLanguage: englishTarget
+            )
+        )
+        #expect(
+            !LlamaCPPTranslationEngine.containsUntranslatedSourceScript(
+                "You need 100 points to get a billion won.",
+                sourceLanguage: .korean,
+                targetLanguage: englishTarget
+            )
+        )
+        #expect(
+            !LlamaCPPTranslationEngine.containsUntranslatedSourceScript(
+                "¡No puede ser!",
+                sourceLanguage: .spanish,
+                targetLanguage: englishTarget
+            )
+        )
+
+        let bubble1 = OCRTextBubble(
+            id: 0,
+            text: "100점 만들어야 10억을 주니까.",
+            normalizedRect: NormalizedRect(x: 0.1, y: 0.1, width: 0.3, height: 0.1),
+            backgroundColor: .white,
+            textColor: .black,
+            isArtworkBackdrop: false
+        )
+        let bubble2 = OCRTextBubble(
+            id: 1,
+            text: "야! 그런 얘기까지 왜...!",
+            normalizedRect: NormalizedRect(x: 0.1, y: 0.3, width: 0.3, height: 0.1),
+            backgroundColor: .white,
+            textColor: .black,
+            isArtworkBackdrop: false
+        )
+
+        let batchPrompt = LlamaCPPTranslationEngine.buildBatchPrompt(
+            bubbles: [bubble1, bubble2],
+            previousLines: ["Earlier line"],
+            sourceLanguage: .korean,
+            targetLanguage: englishTarget
+        )
+        #expect(batchPrompt.contains("Korean"))
+        #expect(batchPrompt.contains("English"))
+
+        let singlePrompt = LlamaCPPTranslationEngine.buildSinglePrompt(
+            bubble: bubble1,
+            previousLines: ["Earlier line"],
+            sourceLanguage: .korean,
+            targetLanguage: englishTarget
+        )
+        #expect(singlePrompt.contains("Korean"))
+        #expect(singlePrompt.contains("English"))
     }
 
     @Test("ComicTranslationService propagates cross-page context, normalizes ALL-CAPS Spanish, and routes .localLLM")
