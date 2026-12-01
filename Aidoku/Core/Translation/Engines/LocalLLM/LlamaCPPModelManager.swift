@@ -42,25 +42,32 @@ final class LlamaCPPModelManager: NSObject, ObservableObject {
             .appendingPathComponent("LocalLLMModels", isDirectory: true)
     }
 
-    nonisolated static func modelFileURL(for model: LocalLLMModel) -> URL {
-        modelDirectory.appendingPathComponent(model.filename, isDirectory: false)
+    nonisolated static func modelFileURL(
+        for model: LocalLLMModel,
+        in directory: URL = modelDirectory
+    ) -> URL {
+        directory.appendingPathComponent(model.filename, isDirectory: false)
     }
 
-    nonisolated static func fileSizeOnDisk(for model: LocalLLMModel) -> Int64? {
-        let url = modelFileURL(for: model)
+    nonisolated static func fileSizeOnDisk(
+        for model: LocalLLMModel,
+        in directory: URL = modelDirectory,
+        minimumValidBytes: Int64 = minimumValidFileBytes
+    ) -> Int64? {
+        let url = modelFileURL(for: model, in: directory)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         guard
             let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
             let fileSize = (attributes[.size] as? NSNumber)?.int64Value,
-            fileSize >= minimumValidFileBytes
+            fileSize >= minimumValidBytes
         else {
             return nil
         }
         return fileSize
     }
 
-    nonisolated static func ensureModelDirectoryExists() throws {
-        var directory = modelDirectory
+    nonisolated static func ensureModelDirectoryExists(at directory: URL = modelDirectory) throws {
+        var directory = directory
         if !FileManager.default.fileExists(atPath: directory.path) {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
@@ -71,6 +78,8 @@ final class LlamaCPPModelManager: NSObject, ObservableObject {
 
     @Published private(set) var states: [LocalLLMModel: ModelState] = [:]
 
+    nonisolated let storageDirectory: URL
+    private nonisolated let minimumValidBytes: Int64
     private let delegateProxy = DownloadDelegateProxy()
     private lazy var urlSession: URLSession = URLSession(
         configuration: .default,
@@ -79,7 +88,12 @@ final class LlamaCPPModelManager: NSObject, ObservableObject {
     )
     private var activeDownloads: [LocalLLMModel: ActiveDownload] = [:]
 
-    override private init() {
+    init(
+        storageDirectory: URL = LlamaCPPModelManager.modelDirectory,
+        minimumValidBytes: Int64 = LlamaCPPModelManager.minimumValidFileBytes
+    ) {
+        self.storageDirectory = storageDirectory
+        self.minimumValidBytes = minimumValidBytes
         super.init()
         delegateProxy.onProgress = { [weak self] model, progress, downloadedBytes, totalBytes in
             Task { @MainActor [weak self] in
@@ -100,7 +114,7 @@ final class LlamaCPPModelManager: NSObject, ObservableObject {
     }
 
     nonisolated func modelFileURL(for model: LocalLLMModel) -> URL {
-        Self.modelFileURL(for: model)
+        Self.modelFileURL(for: model, in: storageDirectory)
     }
 
     nonisolated static func isDownloaded(_ model: LocalLLMModel) -> Bool {
@@ -108,7 +122,31 @@ final class LlamaCPPModelManager: NSObject, ObservableObject {
     }
 
     nonisolated func isDownloaded(_ model: LocalLLMModel) -> Bool {
-        Self.isDownloaded(model)
+        Self.fileSizeOnDisk(for: model, in: storageDirectory, minimumValidBytes: minimumValidBytes) != nil
+    }
+
+    var downloadedModels: [LocalLLMModel] {
+        LocalLLMModel.allCases.filter {
+            if case .downloaded = states[$0] {
+                return true
+            }
+            return false
+        }
+    }
+
+    var totalDownloadedBytes: Int64 {
+        LocalLLMModel.allCases.reduce(into: Int64(0)) { total, model in
+            if case let .downloaded(diskBytes) = states[model] {
+                total += diskBytes
+            }
+        }
+    }
+
+    func diskBytes(for model: LocalLLMModel) -> Int64? {
+        if case let .downloaded(diskBytes) = states[model] {
+            return diskBytes
+        }
+        return nil
     }
 
     func refreshStatesFromDisk() {
@@ -116,7 +154,11 @@ final class LlamaCPPModelManager: NSObject, ObservableObject {
             if activeDownloads[model] != nil {
                 continue
             }
-            if let bytes = Self.fileSizeOnDisk(for: model) {
+            if let bytes = Self.fileSizeOnDisk(
+                for: model,
+                in: storageDirectory,
+                minimumValidBytes: minimumValidBytes
+            ) {
                 states[model] = .downloaded(diskBytes: bytes)
             } else if case .failed = states[model] {
                 continue
@@ -127,7 +169,11 @@ final class LlamaCPPModelManager: NSObject, ObservableObject {
     }
 
     func startDownload(_ model: LocalLLMModel) {
-        if let bytes = Self.fileSizeOnDisk(for: model) {
+        if let bytes = Self.fileSizeOnDisk(
+            for: model,
+            in: storageDirectory,
+            minimumValidBytes: minimumValidBytes
+        ) {
             states[model] = .downloaded(diskBytes: bytes)
             return
         }
@@ -142,9 +188,13 @@ final class LlamaCPPModelManager: NSObject, ObservableObject {
     func download(_ model: LocalLLMModel) async throws -> URL {
         try Task.checkCancellation()
 
-        if let bytes = Self.fileSizeOnDisk(for: model) {
+        if let bytes = Self.fileSizeOnDisk(
+            for: model,
+            in: storageDirectory,
+            minimumValidBytes: minimumValidBytes
+        ) {
             states[model] = .downloaded(diskBytes: bytes)
-            return Self.modelFileURL(for: model)
+            return modelFileURL(for: model)
         }
 
         let waiterID = UUID()
@@ -154,9 +204,13 @@ final class LlamaCPPModelManager: NSObject, ObservableObject {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                if let bytes = Self.fileSizeOnDisk(for: model) {
+                if let bytes = Self.fileSizeOnDisk(
+                    for: model,
+                    in: storageDirectory,
+                    minimumValidBytes: minimumValidBytes
+                ) {
                     states[model] = .downloaded(diskBytes: bytes)
-                    continuation.resume(returning: Self.modelFileURL(for: model))
+                    continuation.resume(returning: modelFileURL(for: model))
                     return
                 }
                 if activeDownloads[model] == nil {
@@ -175,7 +229,7 @@ final class LlamaCPPModelManager: NSObject, ObservableObject {
 
     func cancelDownload(_ model: LocalLLMModel) {
         guard let active = activeDownloads.removeValue(forKey: model) else {
-            states[model] = Self.diskState(for: model)
+            states[model] = diskState(for: model)
             return
         }
         delegateProxy.unregister(taskId: active.task.taskIdentifier)
@@ -183,16 +237,62 @@ final class LlamaCPPModelManager: NSObject, ObservableObject {
         for waiter in active.waiters {
             waiter.continuation.resume(throwing: CancellationError())
         }
-        states[model] = Self.diskState(for: model)
+        states[model] = diskState(for: model)
     }
 
     func delete(_ model: LocalLLMModel) {
         cancelDownload(model)
-        let fileURL = Self.modelFileURL(for: model)
-        try? FileManager.default.removeItem(at: fileURL)
-        states[model] = .notDownloaded
+        let fileURL = modelFileURL(for: model)
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            do {
+                try FileManager.default.removeItem(at: fileURL)
+            } catch {
+                states[model] = .failed(error.localizedDescription)
+                return
+            }
+        }
+        states[model] = diskState(for: model)
         Task {
             await LlamaCPPRuntime.shared.unload(ifMatching: model)
+        }
+    }
+
+    func deleteAll() {
+        for model in LocalLLMModel.allCases {
+            cancelDownload(model)
+        }
+
+        var failedDeletions: [LocalLLMModel: String] = [:]
+        for model in LocalLLMModel.allCases {
+            let fileURL = modelFileURL(for: model)
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                do {
+                    try FileManager.default.removeItem(at: fileURL)
+                } catch {
+                    failedDeletions[model] = error.localizedDescription
+                }
+            }
+        }
+
+        if let contents = try? FileManager.default.contentsOfDirectory(
+            at: storageDirectory,
+            includingPropertiesForKeys: nil
+        ) {
+            for itemURL in contents {
+                try? FileManager.default.removeItem(at: itemURL)
+            }
+        }
+
+        for model in LocalLLMModel.allCases {
+            if let errorMessage = failedDeletions[model] {
+                states[model] = .failed(errorMessage)
+            } else {
+                states[model] = diskState(for: model)
+            }
+        }
+
+        Task {
+            await LlamaCPPRuntime.shared.unloadAll()
         }
     }
 
@@ -205,7 +305,7 @@ final class LlamaCPPModelManager: NSObject, ObservableObject {
         delegateProxy.register(
             taskId: task.taskIdentifier,
             model: model,
-            destinationURL: Self.modelFileURL(for: model)
+            destinationURL: modelFileURL(for: model)
         )
         activeDownloads[model] = ActiveDownload(
             task: task,
@@ -231,7 +331,7 @@ final class LlamaCPPModelManager: NSObject, ObservableObject {
             activeDownloads.removeValue(forKey: model)
             delegateProxy.unregister(taskId: active.task.taskIdentifier)
             active.task.cancel()
-            states[model] = Self.diskState(for: model)
+            states[model] = diskState(for: model)
         } else {
             activeDownloads[model] = active
         }
@@ -263,14 +363,18 @@ final class LlamaCPPModelManager: NSObject, ObservableObject {
 
         switch result {
             case let .success(fileURL):
-                let bytes = Self.fileSizeOnDisk(for: model) ?? model.approximateBytes
+                let bytes = Self.fileSizeOnDisk(
+                    for: model,
+                    in: storageDirectory,
+                    minimumValidBytes: minimumValidBytes
+                ) ?? model.approximateBytes
                 states[model] = .downloaded(diskBytes: bytes)
                 for waiter in active.waiters {
                     waiter.continuation.resume(returning: fileURL)
                 }
             case let .failure(error):
                 if error is CancellationError {
-                    states[model] = Self.diskState(for: model)
+                    states[model] = diskState(for: model)
                 } else {
                     states[model] = .failed(error.localizedDescription)
                 }
@@ -280,8 +384,12 @@ final class LlamaCPPModelManager: NSObject, ObservableObject {
         }
     }
 
-    private static func diskState(for model: LocalLLMModel) -> ModelState {
-        if let bytes = fileSizeOnDisk(for: model) {
+    private func diskState(for model: LocalLLMModel) -> ModelState {
+        if let bytes = Self.fileSizeOnDisk(
+            for: model,
+            in: storageDirectory,
+            minimumValidBytes: minimumValidBytes
+        ) {
             return .downloaded(diskBytes: bytes)
         }
         return .notDownloaded
@@ -384,7 +492,9 @@ private final class DownloadDelegateProxy: NSObject, URLSessionDownloadDelegate,
                 )
             }
 
-            try LlamaCPPModelManager.ensureModelDirectoryExists()
+            try LlamaCPPModelManager.ensureModelDirectoryExists(
+                at: tracked.destinationURL.deletingLastPathComponent()
+            )
             if FileManager.default.fileExists(atPath: tracked.destinationURL.path) {
                 try FileManager.default.removeItem(at: tracked.destinationURL)
             }

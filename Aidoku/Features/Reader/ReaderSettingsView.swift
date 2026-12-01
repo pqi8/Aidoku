@@ -480,17 +480,7 @@ extension ReaderSettingsView {
                         ))
                     )
                 )
-                SettingView(
-                    setting: .init(
-                        key: AppSettings.translation.localModel.key,
-                        title: NSLocalizedString("TRANSLATION_LOCAL_MODEL"),
-                        notification: Notification.Name.translationSettingsChanged.rawValue,
-                        value: .select(.init(
-                            values: LocalLLMModel.allCases.map(\.rawValue),
-                            titles: LocalLLMModel.allCases.map(\.displayName)
-                        ))
-                    )
-                )
+                LocalTranslationModelNavigationRow()
                 SettingView(
                     setting: .init(
                         key: AppSettings.translation.skipEnglishChapters.key,

@@ -359,6 +359,10 @@ extension SettingsView {
             if #available(iOS 18.0, *) {
                 TranslationSettingsDetailView()
             }
+        } else if key == AppSettings.translation.localModel.key {
+            if #available(iOS 18.0, *) {
+                LocalTranslationModelsView()
+            }
         } else if key == "Tracking" {
             SettingsTrackingView()
         } else if key == "About" {
