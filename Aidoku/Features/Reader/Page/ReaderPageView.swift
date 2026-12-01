@@ -55,6 +55,16 @@ class ReaderPageView: UIView {
         set { dictionaryOverlayController.onLookup = newValue }
     }
 
+    private var translationTask: Task<Void, Never>?
+    private var translationGeneration = 0
+    private let translationOverlayContainerView = TranslationOverlayContainerView()
+    private let translationOverlayController = TranslationOverlayController()
+    private var lastTranslatedEngineMode: TranslationEngineMode?
+    private var activeTranslationEngineMode: TranslationEngineMode?
+    private(set) var currentComicTranslationState: PageTranslationState?
+    var isComicTranslationActive = false
+    var onComicTranslationStateChange: ((PageTranslationState) -> Void)?
+
     private var completion: ((Bool) -> Void)?
 
     // MARK: - Reload functionality properties
@@ -79,6 +89,7 @@ class ReaderPageView: UIView {
 
     deinit {
         cancelDictionaryTextAnalysis()
+        cancelComicTranslation(clearOverlay: true)
     }
 
     func configure() {
@@ -97,6 +108,10 @@ class ReaderPageView: UIView {
         imageView.isUserInteractionEnabled = true
         imageView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(imageView)
+
+        translationOverlayContainerView.translatesAutoresizingMaskIntoConstraints = false
+        imageView.addSubview(translationOverlayContainerView)
+        translationOverlayController.containerView = translationOverlayContainerView
 
         dictionaryOverlayContainerView.translatesAutoresizingMaskIntoConstraints = false
         dictionaryOverlayContainerView.backgroundColor = .clear
@@ -120,6 +135,11 @@ class ReaderPageView: UIView {
             imageView.centerXAnchor.constraint(equalTo: centerXAnchor),
             imageView.centerYAnchor.constraint(equalTo: centerYAnchor),
 
+            translationOverlayContainerView.topAnchor.constraint(equalTo: imageView.topAnchor),
+            translationOverlayContainerView.leadingAnchor.constraint(equalTo: imageView.leadingAnchor),
+            translationOverlayContainerView.trailingAnchor.constraint(equalTo: imageView.trailingAnchor),
+            translationOverlayContainerView.bottomAnchor.constraint(equalTo: imageView.bottomAnchor),
+
             dictionaryOverlayContainerView.topAnchor.constraint(equalTo: imageView.topAnchor),
             dictionaryOverlayContainerView.leadingAnchor.constraint(equalTo: imageView.leadingAnchor),
             dictionaryOverlayContainerView.trailingAnchor.constraint(equalTo: imageView.trailingAnchor),
@@ -133,11 +153,17 @@ class ReaderPageView: UIView {
         if needsDictionaryOverlayRender {
             renderDictionaryOverlaysIfNeeded()
         }
+        if translationOverlayContainerView.bounds.size != imageView.bounds.size {
+            imageView.layoutIfNeeded()
+        }
+        translationOverlayController.layoutOverlaysIfNeeded()
     }
 }
 
 extension ReaderPageView {
     func setPage(_ page: Page, sourceId: String? = nil, skipProcessing: Bool = false) async -> Bool {
+        cancelComicTranslation(clearOverlay: true)
+
         // Store current page data for reload functionality
         self.currentPage = page
 
@@ -434,6 +460,7 @@ extension ReaderPageView {
     func setPageText(text: String) {
         cancelDictionaryTextAnalysis()
         clearDictionaryOverlays()
+        cancelComicTranslation(clearOverlay: true)
         imageView.image = nil
         progressView.isHidden = true
 
@@ -477,6 +504,7 @@ extension ReaderPageView {
         fixImageSize()
         startLiveTextAnalysis()
         scheduleDictionaryTextAnalysis()
+        scheduleComicTranslation(force: false)
     }
 }
 
@@ -666,5 +694,144 @@ extension ReaderPageView {
             UIImage(cgImage: leftCGImage, scale: image.scale, orientation: image.imageOrientation),
             UIImage(cgImage: rightCGImage, scale: image.scale, orientation: image.imageOrientation)
         )
+    }
+}
+
+// MARK: - Comic Translation
+extension ReaderPageView {
+    private var pageTranslationIdentifier: String? {
+        guard let currentPage else { return nil }
+        let base = "\(currentPage.sourceId)|\(currentPage.chapterId)|\(currentPage.index)|\(currentPage.imageURL ?? currentPage.zipURL ?? "")"
+        if
+            currentPage.imageURL == nil,
+            currentPage.zipURL == nil,
+            currentPage.base64 == nil,
+            let image = currentPage.image ?? imageView.image
+        {
+            return "\(base)|mem:\(ObjectIdentifier(image).hashValue)"
+        }
+        return base
+    }
+
+    func setComicTranslationActive(_ active: Bool) {
+        isComicTranslationActive = active
+        if active {
+            translationOverlayController.setVisible(true, animated: true)
+            let mode = AppSettings.translation.engine.get()
+            if lastTranslatedEngineMode != mode {
+                scheduleComicTranslation(force: false)
+            }
+        } else {
+            cancelComicTranslation(clearOverlay: false)
+            translationOverlayController.setVisible(false, animated: true)
+        }
+    }
+
+    func refreshComicTranslation(force: Bool) {
+        guard isComicTranslationActive else {
+            clearComicTranslation()
+            return
+        }
+        lastTranslatedEngineMode = nil
+        if force {
+            translationOverlayController.clear()
+        }
+        scheduleComicTranslation(force: force)
+    }
+
+    func reapplyComicTranslationAppearance() {
+        translationOverlayController.applyAppearanceSettings()
+    }
+
+    func clearComicTranslation() {
+        cancelComicTranslation(clearOverlay: true)
+    }
+
+    private func cancelComicTranslation(clearOverlay: Bool) {
+        translationGeneration += 1
+        translationTask?.cancel()
+        translationTask = nil
+        activeTranslationEngineMode = nil
+        translationOverlayController.setTranslating(false)
+        if clearOverlay {
+            lastTranslatedEngineMode = nil
+            currentComicTranslationState = nil
+            translationOverlayController.clear()
+        }
+    }
+
+    private func scheduleComicTranslation(force: Bool) {
+        guard
+            #available(iOS 18.0, *),
+            isComicTranslationActive,
+            let image = imageView.image,
+            let pageIdentifier = pageTranslationIdentifier
+        else {
+            return
+        }
+
+        let mode = AppSettings.translation.engine.get()
+        if !force, translationTask != nil, activeTranslationEngineMode == mode {
+            return
+        }
+        if !force, lastTranslatedEngineMode == mode, translationTask == nil {
+            translationOverlayController.setVisible(true, animated: false)
+            return
+        }
+
+        translationGeneration += 1
+        let generation = translationGeneration
+        translationTask?.cancel()
+        translationTask = nil
+        activeTranslationEngineMode = mode
+
+        let context = PageTranslationContext(
+            pageIdentifier: pageIdentifier,
+            chapterLanguage: currentPage?.language,
+            readingRightToLeft: false
+        )
+
+        translationTask = ComicTranslationScheduler.schedule(
+            image: image,
+            context: context,
+            mode: mode,
+            priority: .visible,
+            forceRefresh: force
+        ) { [weak self] state in
+            guard let self, generation == self.translationGeneration else { return }
+            self.handleComicTranslationState(state, mode: mode, imageSize: image.size)
+        }
+    }
+
+    private func handleComicTranslationState(
+        _ state: PageTranslationState,
+        mode: TranslationEngineMode,
+        imageSize: CGSize
+    ) {
+        currentComicTranslationState = state
+        switch state {
+            case .idle:
+                translationOverlayController.setTranslating(false)
+            case .translating:
+                translationOverlayController.setTranslating(true)
+            case let .translated(result):
+                translationTask = nil
+                activeTranslationEngineMode = nil
+                translationOverlayController.setTranslating(false)
+                guard let currentImage = imageView.image else { return }
+                lastTranslatedEngineMode = mode
+                translationOverlayController.setVisible(isComicTranslationActive, animated: false)
+                translationOverlayController.render(
+                    bubbles: result.bubbles,
+                    imageSize: currentImage.size.width > 0 ? currentImage.size : imageSize,
+                    contentMode: .scaleAspectFit
+                )
+                onComicTranslationStateChange?(state)
+            case .needsLanguagePack, .failed:
+                translationTask = nil
+                activeTranslationEngineMode = nil
+                translationOverlayController.setTranslating(false)
+                onComicTranslationStateChange?(state)
+        }
     }
 }

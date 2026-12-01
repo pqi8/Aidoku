@@ -18,6 +18,7 @@ struct AppSettings {
     static let library = LibrarySettings()
     static let reader = ReaderSettings()
     static let tracking = TrackingSettings()
+    static let translation = TranslationSettings()
 
     private static var keys: [any SettingsDefault] {
         appearance.keys
@@ -30,6 +31,7 @@ struct AppSettings {
             + library.keys
             + reader.keys
             + tracking.keys
+            + translation.keys
     }
 
     static func registerDefaults() {

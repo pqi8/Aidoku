@@ -52,6 +52,7 @@ class ReaderViewController: BaseObservingViewController {
 
     // Dictionary popup state
     private lazy var dictionaryCoordinator = ReaderDictionaryCoordinator(owner: self)
+    private var _translationCoordinator: Any?
     private var _dictionaryLongPressSelection: Any?
     @available(iOS 18.0, *)
     private var dictionaryLongPressSelection: TextRecognizer.Result? {
@@ -68,6 +69,22 @@ class ReaderViewController: BaseObservingViewController {
         AppSettings.dictionary.lookupGesture.get() == .longPress && isDictionaryOCRActiveForCurrentChapter
     }
 
+    private lazy var moreBarButtonItem: UIBarButtonItem = {
+        let button = UIBarButtonItem(
+            image: UIImage(systemName: "safari"),
+            style: .plain,
+            target: self,
+            action: #selector(openWebView)
+        )
+        button.isEnabled = chapter.url != nil
+        return button
+    }()
+    private lazy var settingsBarButtonItem = UIBarButtonItem(
+        image: UIImage(systemName: "textformat.size"),
+        style: .plain,
+        target: self,
+        action: #selector(openReaderSettings)
+    )
     private lazy var activityIndicator = UIActivityIndicatorView(style: .medium)
     private lazy var toolbarView = ReaderToolbarView()
     private var toolbarViewWidthConstraint: NSLayoutConstraint?
@@ -198,22 +215,12 @@ class ReaderViewController: BaseObservingViewController {
                 action: #selector(openChapterList)
             )
         ]
-        let moreButton = UIBarButtonItem(
-            image: UIImage(systemName: "safari"),
-            style: .plain,
-            target: self,
-            action: #selector(openWebView)
-        )
-        moreButton.isEnabled = chapter.url != nil
-        navigationItem.rightBarButtonItems = [
-            moreButton,
-            UIBarButtonItem(
-                image: UIImage(systemName: "textformat.size"),
-                style: .plain,
-                target: self,
-                action: #selector(openReaderSettings)
-            )
-        ]
+        if #available(iOS 18.0, *) {
+            let coordinator = ReaderTranslationCoordinator(owner: self)
+            translationCoordinator = coordinator
+            coordinator.attach(to: self)
+        }
+        updateNavigationBarItems()
 
         // fix navbar being clear
         let navigationBarAppearance = UINavigationBarAppearance()
@@ -357,6 +364,22 @@ class ReaderViewController: BaseObservingViewController {
             addObserver(forName: key, using: dictionaryReloadBlock)
         }
         addObserver(forName: .dictionaryDictionariesChanged, using: dictionaryReloadBlock)
+        if #available(iOS 18.0, *) {
+            let translationSettingsBlock: (Notification) -> Void = { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.translationCoordinator?.handleSettingsChanged()
+                }
+            }
+            addObserver(forName: .translationSettingsChanged, using: translationSettingsBlock)
+            for key in AppSettings.translation.keys {
+                addObserver(forName: key.key, using: translationSettingsBlock)
+            }
+            addObserver(forName: .translationCacheCleared) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.translationCoordinator?.handleCacheCleared()
+                }
+            }
+        }
         // Switch text reader style (paged <-> scroll) without restart
         addObserver(forName: "Reader.textReaderStyle") { [weak self] _ in
             guard let self else { return }
@@ -786,6 +809,10 @@ extension ReaderViewController {
         reader?.readingMode = readingMode
         configureDictionaryOverlayInteractionMode()
         configureDictionaryOverlayTapHandler()
+        updateNavigationBarItems()
+        if #available(iOS 18.0, *) {
+            translationCoordinator?.configureReader()
+        }
         updateAutoScrollButton()
         disableSwipeGestures()
         updateTextThemeOverride()
@@ -1064,6 +1091,10 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
         configureDictionaryLookupGesture()
         configureDictionaryOverlayInteractionMode()
         loadNavbarTitle()
+        updateNavigationBarItems()
+        if #available(iOS 18.0, *) {
+            translationCoordinator?.configureReader()
+        }
     }
 
     func setCurrentPage(_ page: Int, position: Double? = nil) {
@@ -1557,6 +1588,29 @@ extension ReaderViewController {
                 page: currentPage
             )
         }
+    }
+}
+
+// MARK: - Comic Translation
+extension ReaderViewController {
+    @available(iOS 18.0, *)
+    var translationCoordinator: ReaderTranslationCoordinator? {
+        get { _translationCoordinator as? ReaderTranslationCoordinator }
+        set { _translationCoordinator = newValue }
+    }
+
+    var currentChapterLanguage: String? {
+        chapter.language ?? source?.languages.first
+    }
+
+    private func updateNavigationBarItems() {
+        moreBarButtonItem.isEnabled = chapter.url != nil
+        var rightItems = [moreBarButtonItem, settingsBarButtonItem]
+        let isTextReader = reader is ReaderTextViewController || reader is ReaderPagedTextViewController
+        if #available(iOS 18.0, *), !isTextReader, let translationCoordinator {
+            rightItems.append(translationCoordinator.barButtonItem)
+        }
+        navigationItem.rightBarButtonItems = rightItems
     }
 }
 

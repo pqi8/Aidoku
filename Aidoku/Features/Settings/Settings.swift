@@ -83,6 +83,14 @@ enum Settings {
                             icon: .system(name: "character.book.closed.fill", color: "indigo"),
                             info: NSLocalizedString("DICTIONARY_SETTINGS_TEXT")
                         ))
+                    ),
+                    .init(
+                        title: NSLocalizedString("TRANSLATION"),
+                        value: .page(.init(
+                            items: translationSettings,
+                            icon: .system(name: "translate", color: "teal"),
+                            info: NSLocalizedString("TRANSLATION_SETTINGS_TEXT")
+                        ))
                     )
                 ]
             } else {
@@ -835,6 +843,88 @@ extension Settings {
                         maximumValue: 350,
                         stepValue: 10
                     ))
+                )
+            ]))
+        )
+    ]
+
+    private static let translationSettings: [Setting] = [
+        .init(
+            value: .group(.init(items: [
+                .init(
+                    key: AppSettings.translation.enable.key,
+                    title: NSLocalizedString("TRANSLATION_ENABLE"),
+                    notification: Notification.Name.translationSettingsChanged.rawValue,
+                    value: .toggle(.init())
+                ),
+                .init(
+                    key: "Translation.status",
+                    title: NSLocalizedString("TRANSLATION_STATUS_AND_CACHE"),
+                    value: .page(.init(items: []))
+                )
+            ]))
+        ),
+        .init(
+            requires: AppSettings.translation.enable.key,
+            value: .group(.init(
+                footer: "TRANSLATION_ONLY_KOREAN_INFO",
+                items: [
+                    .init(
+                        key: AppSettings.translation.engine.key,
+                        title: NSLocalizedString("TRANSLATION_ENGINE"),
+                        notification: Notification.Name.translationSettingsChanged.rawValue,
+                        value: .select(.init(
+                            values: TranslationEngineMode.allCases.map(\.rawValue),
+                            titles: TranslationEngineMode.allCases.map(\.title)
+                        ))
+                    ),
+                    .init(
+                        key: AppSettings.translation.onlyKoreanChapters.key,
+                        title: NSLocalizedString("TRANSLATION_ONLY_KOREAN"),
+                        notification: Notification.Name.translationSettingsChanged.rawValue,
+                        value: .toggle(.init())
+                    )
+                ]
+            ))
+        ),
+        .init(
+            requires: AppSettings.translation.enable.key,
+            value: .group(.init(items: [
+                .init(
+                    key: AppSettings.translation.overlayOpacity.key,
+                    title: NSLocalizedString("TRANSLATION_OVERLAY_OPACITY"),
+                    notification: Notification.Name.translationSettingsChanged.rawValue,
+                    value: .stepper(.init(
+                        minimumValue: 0.5,
+                        maximumValue: 1,
+                        stepValue: 0.05
+                    ))
+                ),
+                .init(
+                    key: AppSettings.translation.fontScale.key,
+                    title: NSLocalizedString("TRANSLATION_FONT_SCALE"),
+                    notification: Notification.Name.translationSettingsChanged.rawValue,
+                    value: .stepper(.init(
+                        minimumValue: 0.7,
+                        maximumValue: 1.4,
+                        stepValue: 0.05
+                    ))
+                ),
+                .init(
+                    key: AppSettings.translation.overlayPadding.key,
+                    title: NSLocalizedString("TRANSLATION_OVERLAY_PADDING"),
+                    notification: Notification.Name.translationSettingsChanged.rawValue,
+                    value: .stepper(.init(
+                        minimumValue: 0,
+                        maximumValue: 12,
+                        stepValue: 1
+                    ))
+                ),
+                .init(
+                    key: AppSettings.translation.showStatusIndicator.key,
+                    title: NSLocalizedString("TRANSLATION_SHOW_INDICATOR"),
+                    notification: Notification.Name.translationSettingsChanged.rawValue,
+                    value: .toggle(.init())
                 )
             ]))
         )

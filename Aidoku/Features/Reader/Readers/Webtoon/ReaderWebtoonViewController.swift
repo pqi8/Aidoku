@@ -40,6 +40,9 @@ class ReaderWebtoonViewController: ZoomableCollectionViewController {
     private var pages: [[Page]] = []
     private var dictionaryOverlayTapHandler: ((String, String, CGRect, [CGRect]) -> Void)?
     private var dictionaryOverlayInteractionMode: DictionaryOverlayInteractionMode = .none
+    private(set) var comicTranslationActive = false
+    private(set) var comicTranslationRevision = 0
+    private var comicTranslationStateHandler: ((PageTranslationState) -> Void)?
 
     // Indicates if the page slider is currently in use
     private var isSliding = false
@@ -599,6 +602,49 @@ extension ReaderWebtoonViewController: ReaderDictionaryReader {
     }
 }
 
+// MARK: - Comic Translation
+@available(iOS 18.0, *)
+extension ReaderWebtoonViewController: ReaderTranslationReader {
+    func setComicTranslationActive(_ active: Bool) {
+        comicTranslationActive = active
+        for case let cell as ReaderWebtoonPageNode in collectionNode.visibleNodes {
+            cell.setComicTranslationActive(active)
+        }
+    }
+
+    func refreshComicTranslation(force: Bool) {
+        if !force {
+            comicTranslationRevision += 1
+        }
+        for case let cell as ReaderWebtoonPageNode in collectionNode.visibleNodes {
+            cell.comicTranslationRevision = comicTranslationRevision
+            cell.refreshComicTranslation(force: force)
+        }
+    }
+
+    func reapplyComicTranslationAppearance() {
+        for case let cell as ReaderWebtoonPageNode in collectionNode.visibleNodes {
+            cell.reapplyComicTranslationAppearance()
+        }
+    }
+
+    func setComicTranslationStateHandler(_ handler: ((PageTranslationState) -> Void)?) {
+        comicTranslationStateHandler = handler
+        for case let cell as ReaderWebtoonPageNode in collectionNode.visibleNodes {
+            bindComicTranslation(to: cell)
+        }
+    }
+
+    private func bindComicTranslation(to cell: ReaderWebtoonPageNode) {
+        cell.isComicTranslationActive = comicTranslationActive
+        cell.comicTranslationRevision = comicTranslationRevision
+        cell.onComicTranslationStateChange = { [weak self, weak cell] state in
+            guard let self, let cell, cell.isVisible else { return }
+            self.comicTranslationStateHandler?(state)
+        }
+    }
+}
+
 // MARK: - Infinite Scroll
 extension ReaderWebtoonViewController {
 
@@ -989,6 +1035,22 @@ extension ReaderWebtoonViewController: ReaderReaderDelegate {
 
 // MARK: - Collection View Delegate
 extension ReaderWebtoonViewController: ASCollectionDelegate {
+    func collectionNode(_ collectionNode: ASCollectionNode, willDisplayItemWith node: ASCellNode) {
+        if #available(iOS 18.0, *), let pageNode = node as? ReaderWebtoonPageNode {
+            let needsActiveUpdate = pageNode.isComicTranslationActive != comicTranslationActive
+            let needsRevisionRefresh = pageNode.comicTranslationRevision != comicTranslationRevision
+            bindComicTranslation(to: pageNode)
+            if needsActiveUpdate {
+                pageNode.setComicTranslationActive(comicTranslationActive)
+            } else if needsRevisionRefresh {
+                pageNode.refreshComicTranslation(force: false)
+            }
+            pageNode.reapplyComicTranslationAppearance()
+            if comicTranslationActive, case .needsLanguagePack = pageNode.currentComicTranslationState {
+                comicTranslationStateHandler?(.needsLanguagePack)
+            }
+        }
+    }
 
     // Refresh info pages after they move off screen
     func collectionNode(_ collectionNode: ASCollectionNode, didEndDisplayingItemWith node: ASCellNode) {
@@ -1038,6 +1100,7 @@ extension ReaderWebtoonViewController: ASCollectionDataSource {
                 cell.delegate = self
                 if #available(iOS 18.0, *) {
                     self.bindDictionaryOverlayTap(to: cell)
+                    self.bindComicTranslation(to: cell)
                 }
                 return cell
             }

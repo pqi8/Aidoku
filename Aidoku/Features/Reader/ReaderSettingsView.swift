@@ -25,6 +25,7 @@ struct ReaderSettingsView: View {
     @StateObject private var dictionaryLookupEnabled = UserDefaultsBool(key: AppSettings.dictionary.enable.key)
     @StateObject private var dictionaryTextOverlayModeEnabled = UserDefaultsBool(key: AppSettings.dictionary.textOverlayMode.key)
     @StateObject private var restrictOCRLanguages = UserDefaultsBool(key: AppSettings.dictionary.restrictOCRLanguages.key)
+    @StateObject private var translationEnabled = UserDefaultsBool(key: AppSettings.translation.enable.key)
     @StateObject private var autoScroll = UserDefaultsBool(key: "Reader.autoScroll")
 
     // All available font families on the system
@@ -65,6 +66,7 @@ struct ReaderSettingsView: View {
 
                 if #available(iOS 18.0, *), reader != .text {
                     dictionarySection
+                    translationSection
                 }
 
                 Section {
@@ -452,6 +454,90 @@ extension ReaderSettingsView {
             }
         } header: {
             Text(NSLocalizedString("DICTIONARY_LOOKUP"))
+        }
+    }
+
+    @available(iOS 18.0, *)
+    var translationSection: some View {
+        Section {
+            SettingView(
+                setting: .init(
+                    key: AppSettings.translation.enable.key,
+                    title: NSLocalizedString("TRANSLATION_ENABLE"),
+                    notification: Notification.Name.translationSettingsChanged.rawValue,
+                    value: .toggle(.init())
+                )
+            )
+            if translationEnabled.value {
+                SettingView(
+                    setting: .init(
+                        key: AppSettings.translation.engine.key,
+                        title: NSLocalizedString("TRANSLATION_ENGINE"),
+                        notification: Notification.Name.translationSettingsChanged.rawValue,
+                        value: .select(.init(
+                            values: TranslationEngineMode.allCases.map(\.rawValue),
+                            titles: TranslationEngineMode.allCases.map(\.title)
+                        ))
+                    )
+                )
+                SettingView(
+                    setting: .init(
+                        key: AppSettings.translation.onlyKoreanChapters.key,
+                        title: NSLocalizedString("TRANSLATION_ONLY_KOREAN"),
+                        notification: Notification.Name.translationSettingsChanged.rawValue,
+                        value: .toggle(.init(subtitle: NSLocalizedString("TRANSLATION_ONLY_KOREAN_INFO")))
+                    )
+                )
+                SettingView(
+                    setting: .init(
+                        key: AppSettings.translation.overlayOpacity.key,
+                        title: NSLocalizedString("TRANSLATION_OVERLAY_OPACITY"),
+                        notification: Notification.Name.translationSettingsChanged.rawValue,
+                        value: .stepper(.init(
+                            minimumValue: 0.5,
+                            maximumValue: 1,
+                            stepValue: 0.05
+                        ))
+                    )
+                )
+                SettingView(
+                    setting: .init(
+                        key: AppSettings.translation.fontScale.key,
+                        title: NSLocalizedString("TRANSLATION_FONT_SCALE"),
+                        notification: Notification.Name.translationSettingsChanged.rawValue,
+                        value: .stepper(.init(
+                            minimumValue: 0.7,
+                            maximumValue: 1.4,
+                            stepValue: 0.05
+                        ))
+                    )
+                )
+                SettingView(
+                    setting: .init(
+                        key: AppSettings.translation.overlayPadding.key,
+                        title: NSLocalizedString("TRANSLATION_OVERLAY_PADDING"),
+                        notification: Notification.Name.translationSettingsChanged.rawValue,
+                        value: .stepper(.init(
+                            minimumValue: 0,
+                            maximumValue: 12,
+                            stepValue: 1
+                        ))
+                    )
+                )
+                SettingView(
+                    setting: .init(
+                        key: AppSettings.translation.showStatusIndicator.key,
+                        title: NSLocalizedString("TRANSLATION_SHOW_INDICATOR"),
+                        notification: Notification.Name.translationSettingsChanged.rawValue,
+                        value: .toggle(.init())
+                    )
+                )
+            }
+            NavigationLink(destination: TranslationSettingsDetailView()) {
+                Text(NSLocalizedString("TRANSLATION_STATUS_AND_CACHE"))
+            }
+        } header: {
+            Text(NSLocalizedString("TRANSLATION"))
         }
     }
 

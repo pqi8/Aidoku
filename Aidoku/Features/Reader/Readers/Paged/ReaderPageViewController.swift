@@ -265,6 +265,7 @@ class ReaderPageViewController: BaseObservingViewController {
     func clearPage() {
         page = nil
         pageSet = false
+        pageView?.clearComicTranslation()
         pageView?.imageView.image = nil
         zoomView?.zoomEnabled = false
         imageAspectRatio = nil

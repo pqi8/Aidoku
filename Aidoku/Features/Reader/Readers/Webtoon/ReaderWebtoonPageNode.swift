@@ -54,6 +54,17 @@ class ReaderWebtoonPageNode: BaseObservingCellNode {
         set { _textRecognizer = newValue }
     }
 
+    private var translationTask: Task<Void, Never>?
+    private var translationGeneration = 0
+    @MainActor private lazy var translationOverlayContainerView = TranslationOverlayContainerView()
+    private let translationOverlayController = TranslationOverlayController()
+    private var lastTranslatedEngineMode: TranslationEngineMode?
+    private var activeTranslationEngineMode: TranslationEngineMode?
+    private(set) var currentComicTranslationState: PageTranslationState?
+    var comicTranslationRevision = 0
+    var isComicTranslationActive = false
+    var onComicTranslationStateChange: ((PageTranslationState) -> Void)?
+
     private var currentImageRequest: ImageRequest?
 
     var pillarbox = UserDefaults.standard.bool(forKey: "Reader.pillarbox")
@@ -121,6 +132,7 @@ class ReaderWebtoonPageNode: BaseObservingCellNode {
     deinit {
         cancelLiveTextAnalysis()
         cancelDictionaryTextAnalysis()
+        translationTask?.cancel()
     }
 
     override func layout() {
@@ -128,6 +140,9 @@ class ReaderWebtoonPageNode: BaseObservingCellNode {
 
         if needsDictionaryOverlayRender {
             renderDictionaryOverlaysIfNeeded()
+        }
+        Task { @MainActor [weak self] in
+            self?.layoutComicTranslationOverlays()
         }
     }
 
@@ -162,6 +177,15 @@ class ReaderWebtoonPageNode: BaseObservingCellNode {
 
         cancelLiveTextAnalysis()
         cancelDictionaryTextAnalysis()
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                cancelComicTranslation(clearOverlay: true)
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.cancelComicTranslation(clearOverlay: true)
+            }
+        }
         clearDisplayedImage()
         clearDictionaryOverlays()
         hasScheduledDictionaryTextAnalysis = false
@@ -195,6 +219,9 @@ class ReaderWebtoonPageNode: BaseObservingCellNode {
             guard let self = self else { return }
             self.imageNode.frame = context.finalFrame(for: self.imageNode)
             self.textNode.frame = context.finalFrame(for: self.textNode)
+            Task { @MainActor [weak self] in
+                self?.layoutComicTranslationOverlays()
+            }
             if let delegate = self.delegate {
                 Task { @MainActor in
                     delegate.scrollView.contentOffset = delegate.collectionNode.contentOffset
@@ -332,6 +359,13 @@ extension ReaderWebtoonPageNode {
             loadText(text)
         } else {
             // TODO: show error
+        }
+
+        if image != nil, !Task.isCancelled {
+            await MainActor.run { [weak self] in
+                guard #available(iOS 18.0, *), let self, self.isComicTranslationActive else { return }
+                self.scheduleComicTranslation(priority: self.isVisible ? .visible : .preload, force: false)
+            }
         }
     }
 
@@ -533,7 +567,11 @@ extension ReaderWebtoonPageNode {
                     .forEach { imageNode.view.removeInteraction($0) }
                 if let delegate {
                     imageNode.addInteraction(UIContextMenuInteraction(delegate: delegate))
+                    if delegate.comicTranslationActive != self.isComicTranslationActive {
+                        self.isComicTranslationActive = delegate.comicTranslationActive
+                    }
                 }
+                self.mountTranslationOverlayContainerIfNeeded()
 
                 if
                     #available(iOS 16.0, *),
@@ -551,11 +589,21 @@ extension ReaderWebtoonPageNode {
                     hasScheduledDictionaryTextAnalysis = true
                     scheduleDictionaryTextAnalysis()
                 }
+
+                if #available(iOS 18.0, *), self.isVisible, self.isComicTranslationActive {
+                    self.scheduleComicTranslation(priority: .visible, force: false)
+                } else if !self.isComicTranslationActive {
+                    self.translationOverlayController.setVisible(false, animated: false)
+                }
+                self.layoutComicTranslationOverlays()
             }
         } else if let text {
             progressNode.isHidden = true
             textNode.content = MarkdownView(text)
             clearDictionaryOverlays()
+            Task { @MainActor [weak self] in
+                self?.cancelComicTranslation(clearOverlay: true)
+            }
         }
 
         transition()
@@ -663,6 +711,16 @@ extension ReaderWebtoonPageNode {
         cancelLiveTextAnalysis()
         cancelDictionaryTextAnalysis()
         clearDictionaryOverlays()
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                cancelComicTranslation(clearOverlay: !isVisible)
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.cancelComicTranslation(clearOverlay: !self.isVisible)
+            }
+        }
 
         // remove data from non-visible pages
         guard !isVisible else { return }
@@ -725,6 +783,8 @@ extension ReaderWebtoonPageNode {
     /// Reloads the current image by clearing its cache and re-fetching from the source
     @MainActor
     func reloadCurrentImage() async -> Bool {
+        cancelComicTranslation(clearOverlay: true)
+
         // Clear the cache for the current image
         clearCurrentImageCache()
 
@@ -766,6 +826,170 @@ extension ReaderWebtoonPageNode {
             let fullKey = "\(key)-\(settingsKey)"
             let request = ImageRequest(id: fullKey, data: { Data() })
             ImagePipeline.shared.cache.removeCachedImage(for: request)
+        }
+    }
+}
+
+// MARK: - Comic Translation
+extension ReaderWebtoonPageNode {
+    private var pageTranslationIdentifier: String {
+        "\(page.sourceId)|\(page.chapterId)|\(page.index)|\(page.imageURL ?? page.zipURL ?? "")"
+    }
+
+    @MainActor
+    func setComicTranslationActive(_ active: Bool) {
+        isComicTranslationActive = active
+        mountTranslationOverlayContainerIfNeeded()
+        if active {
+            translationOverlayController.setVisible(true, animated: true)
+            let mode = AppSettings.translation.engine.get()
+            if #available(iOS 18.0, *), lastTranslatedEngineMode != mode {
+                scheduleComicTranslation(priority: isVisible ? .visible : .preload, force: false)
+            }
+        } else {
+            cancelComicTranslation(clearOverlay: false)
+            translationOverlayController.setVisible(false, animated: true)
+        }
+    }
+
+    @MainActor
+    func refreshComicTranslation(force: Bool) {
+        guard isComicTranslationActive else {
+            cancelComicTranslation(clearOverlay: true)
+            return
+        }
+        lastTranslatedEngineMode = nil
+        if force {
+            translationOverlayController.clear()
+        }
+        if #available(iOS 18.0, *) {
+            scheduleComicTranslation(priority: isVisible ? .visible : .preload, force: force)
+        }
+    }
+
+    @MainActor
+    func reapplyComicTranslationAppearance() {
+        translationOverlayController.applyAppearanceSettings()
+    }
+
+    @MainActor
+    private func mountTranslationOverlayContainerIfNeeded() {
+        guard isNodeLoaded, image != nil else { return }
+        _ = imageNode.view
+        guard let imageView = imageNode.imageView else { return }
+        if translationOverlayContainerView.superview !== imageView {
+            translationOverlayContainerView.frame = imageView.bounds
+            translationOverlayContainerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            imageView.insertSubview(translationOverlayContainerView, at: 0)
+            translationOverlayController.containerView = translationOverlayContainerView
+        }
+    }
+
+    @MainActor
+    private func layoutComicTranslationOverlays() {
+        guard let imageView = imageNode.imageView else { return }
+        if translationOverlayContainerView.superview === imageView {
+            translationOverlayContainerView.frame = imageView.bounds
+        }
+        translationOverlayController.layoutOverlaysIfNeeded()
+    }
+
+    @MainActor
+    private func cancelComicTranslation(clearOverlay: Bool) {
+        translationGeneration += 1
+        translationTask?.cancel()
+        translationTask = nil
+        activeTranslationEngineMode = nil
+        translationOverlayController.setTranslating(false)
+        if clearOverlay {
+            lastTranslatedEngineMode = nil
+            currentComicTranslationState = nil
+            translationOverlayController.clear()
+        }
+    }
+
+    @available(iOS 18.0, *)
+    @MainActor
+    private func scheduleComicTranslation(priority: ComicTranslationScheduler.Priority, force: Bool) {
+        guard
+            #available(iOS 18.0, *),
+            isComicTranslationActive,
+            let image
+        else {
+            return
+        }
+
+        let mode = AppSettings.translation.engine.get()
+        if !force, translationTask != nil, activeTranslationEngineMode == mode {
+            return
+        }
+        if !force, lastTranslatedEngineMode == mode, translationTask == nil {
+            mountTranslationOverlayContainerIfNeeded()
+            translationOverlayController.setVisible(true, animated: false)
+            layoutComicTranslationOverlays()
+            return
+        }
+
+        mountTranslationOverlayContainerIfNeeded()
+
+        translationGeneration += 1
+        let generation = translationGeneration
+        translationTask?.cancel()
+        translationTask = nil
+        activeTranslationEngineMode = mode
+
+        let pageIdentifier = pageTranslationIdentifier
+        let context = PageTranslationContext(
+            pageIdentifier: pageIdentifier,
+            chapterLanguage: page.language,
+            readingRightToLeft: false
+        )
+
+        translationTask = ComicTranslationScheduler.schedule(
+            image: image,
+            context: context,
+            mode: mode,
+            priority: priority,
+            forceRefresh: force
+        ) { [weak self] state in
+            guard let self, generation == self.translationGeneration else { return }
+            self.handleComicTranslationState(state, mode: mode, imageSize: image.size)
+        }
+    }
+
+    @MainActor
+    private func handleComicTranslationState(
+        _ state: PageTranslationState,
+        mode: TranslationEngineMode,
+        imageSize: CGSize
+    ) {
+        currentComicTranslationState = state
+        switch state {
+            case .idle:
+                translationOverlayController.setTranslating(false)
+            case .translating:
+                mountTranslationOverlayContainerIfNeeded()
+                translationOverlayController.setTranslating(true)
+            case let .translated(result):
+                translationTask = nil
+                activeTranslationEngineMode = nil
+                translationOverlayController.setTranslating(false)
+                guard image != nil else { return }
+                mountTranslationOverlayContainerIfNeeded()
+                lastTranslatedEngineMode = mode
+                translationOverlayController.setVisible(isComicTranslationActive, animated: false)
+                translationOverlayController.render(
+                    bubbles: result.bubbles,
+                    imageSize: image?.size ?? imageSize,
+                    contentMode: .scaleToFill
+                )
+                layoutComicTranslationOverlays()
+                onComicTranslationStateChange?(state)
+            case .needsLanguagePack, .failed:
+                translationTask = nil
+                activeTranslationEngineMode = nil
+                translationOverlayController.setTranslating(false)
+                onComicTranslationStateChange?(state)
         }
     }
 }

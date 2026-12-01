@@ -56,6 +56,8 @@ class ReaderPagedViewController: BaseObservingViewController {
 
     private var dictionaryOverlayTapHandler: ((String, String, CGRect, [CGRect]) -> Void)?
     private var dictionaryOverlayInteractionMode: DictionaryOverlayInteractionMode = .none
+    private var comicTranslationActive = false
+    private var comicTranslationStateHandler: ((PageTranslationState) -> Void)?
 
     private var previousChapter: AidokuRunner.Chapter?
     private var nextChapter: AidokuRunner.Chapter?
@@ -329,6 +331,7 @@ extension ReaderPagedViewController {
         page.pageView?.imageView.addInteraction(UIContextMenuInteraction(delegate: self))
         if #available(iOS 18.0, *) {
             bindDictionaryOverlayTap(to: page)
+            bindComicTranslation(to: page)
         }
         if hasImageCallbacks {
             page.onImageisWideImage = { [weak self, weak page] isWide in
@@ -998,6 +1001,9 @@ extension ReaderPagedViewController: UIPageViewControllerDelegate {
                     doublePageController.secondPageController.pageView?.clearLiveTextSelection()
                 }
             }
+            if #available(iOS 18.0, *), comicTranslationActive {
+                notifyVisibleTranslationPackStateIfNeeded()
+            }
         }
 
         guard
@@ -1261,6 +1267,69 @@ extension ReaderPagedViewController: @MainActor ReaderDictionaryReader {
         controller?.pageView?.onDictionaryOverlayTap = { [weak self, weak controller] text, contextText, rect, charRects in
             guard let self, let imageView = controller?.pageView?.imageView else { return }
             self.forwardDictionaryOverlayTap(text: text, contextText: contextText, rect: rect, charRects: charRects, from: imageView)
+        }
+    }
+}
+
+// MARK: - Comic Translation
+@available(iOS 18.0, *)
+extension ReaderPagedViewController: @MainActor ReaderTranslationReader {
+    func setComicTranslationActive(_ active: Bool) {
+        comicTranslationActive = active
+        let visible = visiblePageControllers()
+        for controller in visible {
+            controller.pageView?.setComicTranslationActive(active)
+        }
+        for controller in pageViewControllers where !visible.contains(controller) {
+            controller.pageView?.setComicTranslationActive(active)
+        }
+    }
+
+    func refreshComicTranslation(force: Bool) {
+        let visible = visiblePageControllers()
+        for controller in visible {
+            controller.pageView?.refreshComicTranslation(force: force)
+        }
+        if !force {
+            for controller in pageViewControllers where !visible.contains(controller) {
+                controller.pageView?.refreshComicTranslation(force: false)
+            }
+        }
+    }
+
+    func reapplyComicTranslationAppearance() {
+        for controller in pageViewControllers {
+            controller.pageView?.reapplyComicTranslationAppearance()
+        }
+    }
+
+    func setComicTranslationStateHandler(_ handler: ((PageTranslationState) -> Void)?) {
+        comicTranslationStateHandler = handler
+        for controller in pageViewControllers {
+            bindComicTranslation(to: controller)
+        }
+    }
+
+    private func bindComicTranslation(to controller: ReaderPageViewController?) {
+        controller?.pageView?.isComicTranslationActive = comicTranslationActive
+        controller?.pageView?.onComicTranslationStateChange = { [weak self, weak controller] state in
+            guard
+                let self,
+                let controller,
+                self.visiblePageControllers().contains(controller)
+            else {
+                return
+            }
+            self.comicTranslationStateHandler?(state)
+        }
+    }
+
+    private func notifyVisibleTranslationPackStateIfNeeded() {
+        for pageVC in visiblePageControllers() {
+            if case .needsLanguagePack = pageVC.pageView?.currentComicTranslationState {
+                comicTranslationStateHandler?(.needsLanguagePack)
+                break
+            }
         }
     }
 }

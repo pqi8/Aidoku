@@ -38,3 +38,11 @@ protocol ReaderDictionaryReader: ReaderReaderDelegate {
     func setDictionaryOverlayInteractionMode(_ mode: DictionaryOverlayInteractionMode)
     func dismissActiveDictionaryOverlay() -> Bool
 }
+
+@available(iOS 18.0, *)
+protocol ReaderTranslationReader: ReaderReaderDelegate {
+    func setComicTranslationActive(_ active: Bool)
+    func refreshComicTranslation(force: Bool)
+    func reapplyComicTranslationAppearance()
+    func setComicTranslationStateHandler(_ handler: ((PageTranslationState) -> Void)?)
+}

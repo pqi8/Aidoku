@@ -355,6 +355,10 @@ extension SettingsView {
             if #available(iOS 18.0, *) {
                 DictionaryVocabListView().environmentObject(path)
             }
+        } else if key == "Translation.status" {
+            if #available(iOS 18.0, *) {
+                TranslationSettingsDetailView()
+            }
         } else if key == "Tracking" {
             SettingsTrackingView()
         } else if key == "About" {
