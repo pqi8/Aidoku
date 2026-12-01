@@ -491,6 +491,14 @@ extension ReaderSettingsView {
                 )
                 SettingView(
                     setting: .init(
+                        key: AppSettings.translation.pretranslateChapter.key,
+                        title: NSLocalizedString("TRANSLATION_PRETRANSLATE_CHAPTER"),
+                        notification: Notification.Name.translationSettingsChanged.rawValue,
+                        value: .toggle(.init(subtitle: NSLocalizedString("TRANSLATION_PRETRANSLATE_CHAPTER_INFO")))
+                    )
+                )
+                SettingView(
+                    setting: .init(
                         key: AppSettings.translation.overlayOpacity.key,
                         title: NSLocalizedString("TRANSLATION_OVERLAY_OPACITY"),
                         notification: Notification.Name.translationSettingsChanged.rawValue,

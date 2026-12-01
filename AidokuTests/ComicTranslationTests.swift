@@ -1032,48 +1032,49 @@ private struct MockTranslationEngine: ComicTranslationEngine {
     }
 }
 
-@Suite struct OCRCleanupLanguageLockAndLocalLLMTests {
-    private func makeBitmapImage(
-        width: Int = 200,
-        height: Int = 200,
-        draw: (CGContext) -> Void
-    ) throws -> CGImage {
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-        let context = try #require(
-            CGContext(
-                data: nil,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: width * 4,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: bitmapInfo
-            )
+private func makeTranslationBitmapImage(
+    width: Int = 200,
+    height: Int = 200,
+    draw: (CGContext) -> Void
+) throws -> CGImage {
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    let context = try #require(
+        CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo
         )
-        draw(context)
-        return try #require(context.makeImage())
-    }
+    )
+    draw(context)
+    return try #require(context.makeImage())
+}
 
-    private func makeTextPageImage(
-        text: String,
-        size: CGSize = CGSize(width: 900, height: 300),
-        fontSize: CGFloat = 46,
-        origin: CGPoint = CGPoint(x: 80, y: 110)
-    ) -> UIImage {
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: size, format: format)
-        return renderer.image { rendererContext in
-            UIColor.white.setFill()
-            rendererContext.fill(CGRect(origin: .zero, size: size))
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: fontSize, weight: .bold),
-                .foregroundColor: UIColor.black
-            ]
-            NSString(string: text).draw(at: origin, withAttributes: attributes)
-        }
+private func makeTranslationTextPageImage(
+    text: String,
+    size: CGSize = CGSize(width: 900, height: 300),
+    fontSize: CGFloat = 46,
+    origin: CGPoint = CGPoint(x: 80, y: 110)
+) -> UIImage {
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = true
+    let renderer = UIGraphicsImageRenderer(size: size, format: format)
+    return renderer.image { rendererContext in
+        UIColor.white.setFill()
+        rendererContext.fill(CGRect(origin: .zero, size: size))
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: fontSize, weight: .bold),
+            .foregroundColor: UIColor.black
+        ]
+        NSString(string: text).draw(at: origin, withAttributes: attributes)
     }
+}
+
+@Suite struct OCRCleanupLanguageLockAndLocalLLMTests {
 
     @Test("Cleans Spanish hyphenated line wraps, spacing artifacts, and all-caps lettering")
     func spanishCleanupAndSentenceCasing() {
@@ -1111,7 +1112,7 @@ private struct MockTranslationEngine: ComicTranslationEngine {
 
     @Test("Keeps separate speech bubbles divided by dark border apart while merging inside single bubble")
     func borderAwareBubbleSeparation() throws {
-        let cgImage = try makeBitmapImage(width: 200, height: 200) { context in
+        let cgImage = try makeTranslationBitmapImage(width: 200, height: 200) { context in
             // White background representing bright bubble interiors.
             context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
             context.fill(CGRect(x: 0, y: 0, width: 200, height: 200))
@@ -1352,7 +1353,7 @@ private struct MockTranslationEngine: ComicTranslationEngine {
             (recordingEngine, nil)
         }
 
-        let page1 = makeTextPageImage(text: "¡FUE MEJOR QUE CONMIGO!")
+        let page1 = makeTranslationTextPageImage(text: "¡FUE MEJOR QUE CONMIGO!")
         let page1Result = try await service.translatePage(
             image: page1,
             context: PageTranslationContext(
@@ -1363,7 +1364,7 @@ private struct MockTranslationEngine: ComicTranslationEngine {
         )
         #expect(!page1Result.bubbles.isEmpty)
 
-        let page2 = makeTextPageImage(text: "¿Qué está pasando aquí?")
+        let page2 = makeTranslationTextPageImage(text: "¿Qué está pasando aquí?")
         _ = try await service.translatePage(
             image: page2,
             context: PageTranslationContext(
@@ -1537,5 +1538,140 @@ private struct MockTranslationEngine: ComicTranslationEngine {
         for model in LocalLLMModel.allCases {
             #expect(manager.states[model] == .notDownloaded)
         }
+    }
+}
+
+@Suite struct ContinuousChapterTranslationTests {
+    @Test("Sync memory snapshot, chapter override snapshot, runner traversal, empty page cache, and coalescing")
+    @MainActor
+    func continuousChapterTranslationPrimitives() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ContinuousChapterTranslation-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. Sync memory cache snapshot stays in sync across store, remove, and clearAll.
+        let cache = ComicTranslationCache(directoryURL: tempDir)
+        let keyA = ComicTranslationCache.makeCacheKey(pageIdentifier: "src|ch1|0", engineId: "mock")
+        let keyB = ComicTranslationCache.makeCacheKey(pageIdentifier: "src|ch1|1", engineId: "mock")
+        let resultA = PageTranslationResult(
+            cacheKey: keyA,
+            engineId: "mock",
+            sourceLanguage: "ko",
+            targetLanguage: "en",
+            bubbles: [],
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        let resultB = PageTranslationResult(
+            cacheKey: keyB,
+            engineId: "mock",
+            sourceLanguage: "ko",
+            targetLanguage: "en",
+            bubbles: [],
+            createdAt: Date(timeIntervalSince1970: 1_700_000_001)
+        )
+
+        #expect(cache.cachedResultInMemory(forKey: keyA) == nil)
+        await cache.store(resultA)
+        await cache.store(resultB)
+        #expect(cache.cachedResultInMemory(forKey: keyA) == resultA)
+        #expect(cache.cachedResultInMemory(forKey: keyB) == resultB)
+
+        await cache.remove(forKey: keyA)
+        #expect(cache.cachedResultInMemory(forKey: keyA) == nil)
+        #expect(cache.cachedResultInMemory(forKey: keyB) == resultB)
+
+        await cache.clearAll()
+        #expect(cache.cachedResultInMemory(forKey: keyB) == nil)
+
+        // 2. Sync chapter language override snapshot tracks setUserOverride, clear, and clearAll.
+        let lock = ComicChapterLanguageLock()
+        let chapterKey = "src|ch10"
+        #expect(lock.cachedUserOverride(for: chapterKey) == nil)
+        await lock.setUserOverride(.japanese, for: chapterKey)
+        #expect(lock.cachedUserOverride(for: chapterKey) == .japanese)
+        await lock.clear(chapterKey: chapterKey)
+        #expect(lock.cachedUserOverride(for: chapterKey) == nil)
+        await lock.setUserOverride(.spanish, for: chapterKey)
+        #expect(lock.cachedUserOverride(for: chapterKey) == .spanish)
+        await lock.clearAll()
+        #expect(lock.cachedUserOverride(for: chapterKey) == nil)
+
+        // 3. ChapterTranslationRunner.nextPageIndex walks forward from anchor, wraps around, and finishes cleanly.
+        #expect(ChapterTranslationRunner.nextPageIndex(totalCount: 5, anchorIndex: 2, completed: [2, 3]) == 4)
+        #expect(ChapterTranslationRunner.nextPageIndex(totalCount: 5, anchorIndex: 3, completed: [0, 3, 4]) == 1)
+        #expect(ChapterTranslationRunner.nextPageIndex(totalCount: 5, anchorIndex: 0, completed: [0, 1, 2, 3, 4]) == nil)
+
+        // 4. Empty-bubble pages are persisted in cache so subsequent lookups avoid re-running OCR/engine.
+        let countingEngine = MockTranslationEngine(id: "mock-empty-cache", displayName: "Mock") { bubbles in
+            bubbles.map { "Translated: \($0.text)" }
+        }
+        let emptyTestService = ComicTranslationService(
+            cache: cache,
+            languageLock: lock,
+            primaryEngineBuilder: { _ in (countingEngine, nil) }
+        )
+        let blankCGImage = try makeTranslationBitmapImage { context in
+            context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: 120, height: 80))
+        }
+        let blankImage = UIImage(cgImage: blankCGImage)
+        let blankContext = PageTranslationContext(pageIdentifier: "src|ch10|blank", chapterIdentifier: chapterKey)
+        let firstBlank = try await emptyTestService.translatePage(
+            image: blankImage,
+            context: blankContext,
+            mode: .automatic
+        )
+        #expect(firstBlank.bubbles.isEmpty)
+        let emptyKey = emptyTestService.cacheKey(for: "src|ch10|blank", mode: .automatic)
+        #expect(cache.cachedResultInMemory(forKey: emptyKey) != nil)
+        #expect(await cache.result(forKey: emptyKey)?.bubbles.isEmpty == true)
+
+        // 5. ComicTranslationScheduler.translate coalesces concurrent calls and survives single-waiter cancellation.
+        let slowEngine = MockTranslationEngine(id: "mock-coalesce", displayName: "Mock Slow") { bubbles in
+            try await Task.sleep(nanoseconds: 100_000_000)
+            return bubbles.map { "Coalesced: \($0.text)" }
+        }
+        let coalescedService = ComicTranslationService(
+            cache: cache,
+            languageLock: ComicChapterLanguageLock(),
+            primaryEngineBuilder: { _ in (slowEngine, nil) }
+        )
+        let textImage = makeTranslationTextPageImage(text: "안녕하세요! 반갑습니다.")
+        let sharedContext = PageTranslationContext(
+            pageIdentifier: "src|ch10|coalesce",
+            chapterIdentifier: chapterKey
+        )
+
+        let waiter1 = Task {
+            try await ComicTranslationScheduler.translate(
+                image: textImage,
+                context: sharedContext,
+                mode: .automatic,
+                priority: .preload,
+                forceRefresh: false,
+                service: coalescedService,
+                cache: cache,
+                languageLock: lock
+            )
+        }
+        let waiter2 = Task {
+            try await ComicTranslationScheduler.translate(
+                image: textImage,
+                context: sharedContext,
+                mode: .automatic,
+                priority: .visible,
+                forceRefresh: false,
+                service: coalescedService,
+                cache: cache,
+                languageLock: lock
+            )
+        }
+
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        waiter1.cancel()
+        let waiter2Result = try await waiter2.value
+        #expect(!waiter2Result.bubbles.isEmpty)
+        #expect(await slowEngine.recorder.callCount == 1)
     }
 }

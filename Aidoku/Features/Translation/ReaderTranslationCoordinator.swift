@@ -15,6 +15,7 @@ import UIKit
 final class ReaderTranslationCoordinator {
     fileprivate enum BannerKind: Equatable {
         case translating
+        case translatingChapter(completed: Int, total: Int)
         case needsLanguagePack(ComicSourceLanguage)
         case needsLocalModel(LocalLLMModel)
         case downloadingLocalModel(LocalLLMModel)
@@ -49,9 +50,13 @@ final class ReaderTranslationCoordinator {
 
     fileprivate var bannerView: BannerControl?
     fileprivate var currentBannerKind: BannerKind?
+    fileprivate weak var chapterProgressLabel: UILabel?
     fileprivate var bannerDismissTask: Task<Void, Never>?
     private var languagePackDownloadTask: Task<Void, Never>?
     private var localModelDownloadTask: Task<Void, Never>?
+    fileprivate let chapterRunner = ChapterTranslationRunner()
+    private var currentChapterPages: [Page] = []
+    private var currentPageNumber = 1
 
     var isActiveForCurrentChapter: Bool {
         if let sessionEnabledOverride {
@@ -78,6 +83,12 @@ final class ReaderTranslationCoordinator {
 
     init(owner: ReaderViewController) {
         self.owner = owner
+        chapterRunner.onProgressChange = { [weak self] progress in
+            self?.handleChapterProgress(progress)
+        }
+        chapterRunner.onBlockingState = { [weak self] state in
+            self?.handlePageTranslationState(state)
+        }
     }
 
     func attach(to owner: ReaderViewController) {
@@ -103,8 +114,9 @@ final class ReaderTranslationCoordinator {
         updateBarButtonAppearance()
 
         if !active {
+            stopChapterTranslation()
             dismissBanner()
-        } else if !AppSettings.translation.showStatusIndicator.get(), currentBannerKind == .translating {
+        } else if !AppSettings.translation.showStatusIndicator.get(), isTranslatingBanner {
             dismissBanner()
         }
 
@@ -113,6 +125,36 @@ final class ReaderTranslationCoordinator {
             self?.handlePageTranslationState(state)
         }
         reader.setComicTranslationActive(active)
+        if active {
+            restartChapterTranslationIfEnabled(forceRestart: false)
+        }
+    }
+
+    func handleChapterPagesUpdated(pages: [Page], startPage: Int) {
+        currentChapterPages = pages.filter { $0.type == .imagePage && !$0.isTextPage }
+        currentPageNumber = max(1, startPage)
+        guard isActiveForCurrentChapter, AppSettings.translation.pretranslateChapter.get() else {
+            stopChapterTranslation()
+            return
+        }
+        startChapterTranslation(forceRestart: false)
+    }
+
+    func handleCurrentPageChanged(_ page: Int) {
+        currentPageNumber = max(1, page)
+        chapterRunner.updateAnchorPage(currentPageNumber)
+    }
+
+    func resumeChapterTranslationIfNeeded() {
+        guard isActiveForCurrentChapter, AppSettings.translation.pretranslateChapter.get() else { return }
+        startChapterTranslation(forceRestart: false)
+    }
+
+    func stopChapterTranslation() {
+        chapterRunner.stop()
+        if case .translatingChapter = currentBannerKind {
+            dismissBanner()
+        }
     }
 
     func toggleTranslation() {
@@ -134,10 +176,14 @@ final class ReaderTranslationCoordinator {
         updateBarButtonAppearance()
 
         if !targetActive {
+            stopChapterTranslation()
             dismissBanner()
         }
 
         (owner?.reader as? ReaderTranslationReader)?.setComicTranslationActive(targetActive)
+        if targetActive {
+            restartChapterTranslationIfEnabled(forceRestart: false)
+        }
     }
 
     func handleSettingsChanged() {
@@ -151,8 +197,9 @@ final class ReaderTranslationCoordinator {
         updateBarButtonAppearance()
 
         if !active {
+            stopChapterTranslation()
             dismissBanner()
-        } else if !AppSettings.translation.showStatusIndicator.get(), currentBannerKind == .translating {
+        } else if !AppSettings.translation.showStatusIndicator.get(), isTranslatingBanner {
             dismissBanner()
         }
 
@@ -162,14 +209,21 @@ final class ReaderTranslationCoordinator {
         if active && (engineChanged || activeChanged) {
             reader.refreshComicTranslation(force: false)
         }
+        if active && AppSettings.translation.pretranslateChapter.get() {
+            startChapterTranslation(forceRestart: engineChanged || activeChanged)
+        } else if !active || !AppSettings.translation.pretranslateChapter.get() {
+            stopChapterTranslation()
+        }
     }
 
     func handleCacheCleared() {
         guard let reader = owner?.reader as? ReaderTranslationReader else { return }
         if !isActiveForCurrentChapter {
+            stopChapterTranslation()
             reader.setComicTranslationActive(false)
         }
         reader.refreshComicTranslation(force: false)
+        restartChapterTranslationIfEnabled(forceRestart: true)
     }
 
     func downloadLanguagePack(for language: ComicSourceLanguage = .korean) {
@@ -185,6 +239,7 @@ final class ReaderTranslationCoordinator {
                 )
                 guard !Task.isCancelled else { return }
                 (self.owner?.reader as? ReaderTranslationReader)?.refreshComicTranslation(force: false)
+                self.restartChapterTranslationIfEnabled(forceRestart: true)
             } catch is CancellationError {
                 // Ignore user or lifecycle cancellation.
             } catch {
@@ -208,6 +263,7 @@ final class ReaderTranslationCoordinator {
                 }
                 self.updateBarButtonAppearance()
                 (self.owner?.reader as? ReaderTranslationReader)?.refreshComicTranslation(force: false)
+                self.restartChapterTranslationIfEnabled(forceRestart: true)
             } catch is CancellationError {
                 if case .downloadingLocalModel = self.currentBannerKind {
                     self.dismissBanner()
@@ -216,6 +272,71 @@ final class ReaderTranslationCoordinator {
                 guard !Task.isCancelled else { return }
                 self.showBanner(kind: .error(error.localizedDescription))
             }
+        }
+    }
+
+    fileprivate func translateWholeChapterManually() {
+        ensureActiveForMenuAction()
+        updateBarButtonAppearance()
+        startChapterTranslation(forceRestart: true)
+    }
+
+    fileprivate func restartChapterTranslationIfEnabled(forceRestart: Bool) {
+        guard isActiveForCurrentChapter, AppSettings.translation.pretranslateChapter.get() else {
+            stopChapterTranslation()
+            return
+        }
+        startChapterTranslation(forceRestart: forceRestart)
+    }
+
+    private func startChapterTranslation(forceRestart: Bool) {
+        guard
+            let owner,
+            !currentChapterPages.isEmpty,
+            !(owner.reader is ReaderTextViewController),
+            !(owner.reader is ReaderPagedTextViewController)
+        else { return }
+
+        chapterRunner.start(
+            pages: currentChapterPages,
+            startPage: currentPageNumber,
+            chapterIdentifier: owner.currentChapterIdentifier,
+            chapterLanguage: owner.currentChapterLanguage,
+            readingRightToLeft: owner.readingMode == .rtl,
+            source: owner.source,
+            temporaryPageStore: owner.temporaryPageStore,
+            mode: AppSettings.translation.engine.get(),
+            forceRestart: forceRestart
+        )
+    }
+
+    private var isTranslatingBanner: Bool {
+        switch currentBannerKind {
+            case .translating, .translatingChapter:
+                return true
+            default:
+                return false
+        }
+    }
+
+    private func handleChapterProgress(_ progress: ChapterTranslationRunner.Progress) {
+        guard progress.isRunning, isActiveForCurrentChapter else {
+            if case .translatingChapter = currentBannerKind {
+                dismissBanner()
+            }
+            return
+        }
+        guard AppSettings.translation.showStatusIndicator.get() else {
+            if case .translatingChapter = currentBannerKind {
+                dismissBanner()
+            }
+            return
+        }
+        switch currentBannerKind {
+            case nil, .translating, .translatingChapter:
+                showBanner(kind: .translatingChapter(completed: progress.completed, total: progress.total))
+            case .needsLanguagePack, .needsLocalModel, .downloadingLocalModel, .error:
+                break
         }
     }
 
@@ -246,9 +367,14 @@ final class ReaderTranslationCoordinator {
             case .translating:
                 guard isActiveForCurrentChapter else { return }
                 guard AppSettings.translation.showStatusIndicator.get() else {
-                    if currentBannerKind == .translating {
+                    if isTranslatingBanner {
                         dismissBanner()
                     }
+                    return
+                }
+                if chapterRunner.isRunning {
+                    let progress = chapterRunner.progress
+                    showBanner(kind: .translatingChapter(completed: progress.completed, total: progress.total))
                     return
                 }
                 guard currentBannerKind == nil || currentBannerKind == .translating else { return }
@@ -270,6 +396,10 @@ final class ReaderTranslationCoordinator {
                     switch currentBannerKind {
                         case .translating, .needsLanguagePack, .needsLocalModel:
                             dismissBanner()
+                        case .translatingChapter:
+                            if !chapterRunner.isRunning {
+                                dismissBanner()
+                            }
                         case .downloadingLocalModel, .error:
                             break
                     }
@@ -278,6 +408,20 @@ final class ReaderTranslationCoordinator {
     }
 
     private func showBanner(kind: BannerKind) {
+        if case let .translatingChapter(completed, total) = kind,
+           case .translatingChapter = currentBannerKind,
+           bannerView != nil,
+           let chapterProgressLabel
+        {
+            chapterProgressLabel.text = String(
+                format: NSLocalizedString("TRANSLATION_CHAPTER_PROGRESS_FORMAT"),
+                Int32(clamping: completed),
+                Int32(clamping: total)
+            )
+            currentBannerKind = kind
+            return
+        }
+
         if currentBannerKind == kind, bannerView != nil {
             if case .error = kind {
                 scheduleBannerAutoDismiss()
@@ -303,7 +447,7 @@ final class ReaderTranslationCoordinator {
                 let preferredWidth = banner.widthAnchor.constraint(equalToConstant: 480)
                 preferredWidth.priority = .defaultHigh
                 constraints.append(preferredWidth)
-            case .translating, .downloadingLocalModel, .error:
+            case .translating, .translatingChapter, .downloadingLocalModel, .error:
                 break
         }
 
@@ -411,6 +555,29 @@ private extension ReaderTranslationCoordinator {
             children: [autoLanguageAction] + explicitLanguageActions
         )
 
+        let chapterTranslationAction: UIAction
+        if chapterRunner.isRunning {
+            let progress = chapterRunner.progress
+            chapterTranslationAction = UIAction(
+                title: NSLocalizedString("TRANSLATION_STOP_CHAPTER_TRANSLATION"),
+                subtitle: String(
+                    format: NSLocalizedString("TRANSLATION_CHAPTER_PROGRESS_FORMAT"),
+                    Int32(clamping: progress.completed),
+                    Int32(clamping: progress.total)
+                ),
+                image: UIImage(systemName: "stop.circle")
+            ) { [weak self] _ in
+                self?.stopChapterTranslation()
+            }
+        } else {
+            chapterTranslationAction = UIAction(
+                title: NSLocalizedString("TRANSLATION_TRANSLATE_CHAPTER"),
+                image: UIImage(systemName: "text.book.closed")
+            ) { [weak self] _ in
+                self?.translateWholeChapterManually()
+            }
+        }
+
         let retranslateAction = UIAction(
             title: NSLocalizedString("TRANSLATION_RETRANSLATE_PAGE"),
             image: UIImage(systemName: "arrow.clockwise")
@@ -432,7 +599,7 @@ private extension ReaderTranslationCoordinator {
         let actionsMenu = UIMenu(
             title: "",
             options: .displayInline,
-            children: [retranslateAction, downloadPacksMenu]
+            children: [chapterTranslationAction, retranslateAction, downloadPacksMenu]
         )
 
         return [engineMenu, remoteModelMenu, localModelMenu, sourceLanguageMenu, actionsMenu]
@@ -632,6 +799,7 @@ private extension ReaderTranslationCoordinator {
             self.ensureActiveForMenuAction()
             self.updateBarButtonAppearance()
             (self.owner?.reader as? ReaderTranslationReader)?.refreshComicTranslation(force: false)
+            self.restartChapterTranslationIfEnabled(forceRestart: true)
         }
     }
 
@@ -649,6 +817,7 @@ private extension ReaderTranslationCoordinator {
             self.ensureActiveForMenuAction()
             self.updateBarButtonAppearance()
             (self.owner?.reader as? ReaderTranslationReader)?.refreshComicTranslation(force: false)
+            self.restartChapterTranslationIfEnabled(forceRestart: true)
         }
     }
 
@@ -663,6 +832,7 @@ private extension ReaderTranslationCoordinator {
             self.ensureActiveForMenuAction()
             self.updateBarButtonAppearance()
             (self.owner?.reader as? ReaderTranslationReader)?.refreshComicTranslation(force: false)
+            self.restartChapterTranslationIfEnabled(forceRestart: true)
         }
     }
 
@@ -679,6 +849,7 @@ private extension ReaderTranslationCoordinator {
             self.ensureActiveForMenuAction()
             self.updateBarButtonAppearance()
             (self.owner?.reader as? ReaderTranslationReader)?.refreshComicTranslation(force: true)
+            self.restartChapterTranslationIfEnabled(forceRestart: true)
         }
     }
 }
@@ -694,7 +865,7 @@ private extension ReaderTranslationCoordinator {
         banner.layer.shadowOffset = CGSize(width: 0, height: 4)
 
         let cornerRadius: CGFloat = switch kind {
-            case .translating, .downloadingLocalModel: 15
+            case .translating, .translatingChapter, .downloadingLocalModel: 15
             case .needsLanguagePack, .needsLocalModel: 16
             case .error: 18
         }
@@ -731,11 +902,24 @@ private extension ReaderTranslationCoordinator {
 
         switch kind {
             case .translating:
-                configureSpinnerCapsule(
+                chapterProgressLabel = configureSpinnerCapsule(
                     banner: banner,
                     blurView: blurView,
                     stackView: stackView,
                     text: "\(NSLocalizedString("TRANSLATION_TRANSLATING"))…"
+                )
+
+            case let .translatingChapter(completed, total):
+                let progressText = String(
+                    format: NSLocalizedString("TRANSLATION_CHAPTER_PROGRESS_FORMAT"),
+                    Int32(clamping: completed),
+                    Int32(clamping: total)
+                )
+                chapterProgressLabel = configureSpinnerCapsule(
+                    banner: banner,
+                    blurView: blurView,
+                    stackView: stackView,
+                    text: progressText
                 )
 
             case let .downloadingLocalModel(model):
@@ -813,12 +997,13 @@ private extension ReaderTranslationCoordinator {
         return banner
     }
 
+    @discardableResult
     func configureSpinnerCapsule(
         banner: BannerControl,
         blurView: UIVisualEffectView,
         stackView: UIStackView,
         text: String
-    ) {
+    ) -> UILabel {
         banner.isUserInteractionEnabled = false
         banner.capsuleBlurView = blurView
         stackView.isUserInteractionEnabled = false
@@ -842,6 +1027,7 @@ private extension ReaderTranslationCoordinator {
 
         stackView.addArrangedSubview(spinner)
         stackView.addArrangedSubview(messageLabel)
+        return messageLabel
     }
 
     func configureDownloadPrompt(
@@ -925,6 +1111,7 @@ private extension ReaderTranslationCoordinator {
         bannerDismissTask?.cancel()
         bannerDismissTask = nil
         currentBannerKind = nil
+        chapterProgressLabel = nil
 
         guard let oldBanner = bannerView else { return }
         bannerView = nil

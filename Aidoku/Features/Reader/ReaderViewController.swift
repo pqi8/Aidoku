@@ -24,7 +24,7 @@ class ReaderViewController: BaseObservingViewController {
     var readingMode: ReadingMode = .rtl
     var defaultReadingMode: ReadingMode?
     private var tapZone: TapZone?
-    private let temporaryPageStore = ReaderTemporaryPageStore()
+    let temporaryPageStore = ReaderTemporaryPageStore()
 
     private var chapterList: [AidokuRunner.Chapter]
     private var chaptersToMark: [AidokuRunner.Chapter] = []
@@ -456,12 +456,18 @@ class ReaderViewController: BaseObservingViewController {
         if let reader = reader as? ReaderWebtoonViewController {
             reader.resumeAutoScroll()
         }
+        if #available(iOS 18.0, *) {
+            translationCoordinator?.resumeChapterTranslationIfNeeded()
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
 
         (reader as? ReaderWebtoonViewController)?.stopAutoScroll()
+        if #available(iOS 18.0, *) {
+            translationCoordinator?.stopChapterTranslation()
+        }
 
         if !chaptersToRemoveDownload.isEmpty {
             Task {
@@ -691,6 +697,9 @@ extension ReaderViewController {
     }
 
     @objc func close() {
+        if #available(iOS 18.0, *) {
+            translationCoordinator?.stopChapterTranslation()
+        }
         Task {
             await temporaryPageStore.removeAll()
         }
@@ -1120,6 +1129,9 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
         let page = max(1, min(pages.lowerBound, totalPages))
         currentPage = page
         currentPosition = position
+        if #available(iOS 18.0, *) {
+            translationCoordinator?.handleCurrentPageChanged(page)
+        }
         toolbarView.currentPage = page
         toolbarView.updateSliderPosition()
         // Mark as completed when reaching the last page
@@ -1195,6 +1207,8 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
                 }
                 setChapter(chapter)
                 loadCurrentChapter()
+            } else if #available(iOS 18.0, *) {
+                translationCoordinator?.handleChapterPagesUpdated(pages: pages, startPage: currentPage)
             }
         }
     }

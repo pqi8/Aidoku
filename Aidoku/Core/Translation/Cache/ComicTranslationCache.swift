@@ -9,13 +9,44 @@ import CryptoKit
 import Foundation
 
 actor ComicTranslationCache {
+    private final class SyncMemorySnapshot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: PageTranslationResult] = [:]
+
+        func get(_ key: String) -> PageTranslationResult? {
+            lock.lock()
+            let value = entries[key]
+            lock.unlock()
+            return value
+        }
+
+        func set(_ value: PageTranslationResult, forKey key: String) {
+            lock.lock()
+            entries[key] = value
+            lock.unlock()
+        }
+
+        func remove(forKey key: String) {
+            lock.lock()
+            entries.removeValue(forKey: key)
+            lock.unlock()
+        }
+
+        func removeAll() {
+            lock.lock()
+            entries.removeAll()
+            lock.unlock()
+        }
+    }
+
     static let shared = ComicTranslationCache()
 
-    private static let maxMemoryEntries = 60
+    private static let maxMemoryEntries = 240
 
     private let directoryURL: URL
     private var memoryCache: [String: PageTranslationResult] = [:]
     private var accessOrder: [String] = []
+    private let syncSnapshot = SyncMemorySnapshot()
 
     init(directoryURL: URL? = nil) {
         if let directoryURL {
@@ -36,6 +67,11 @@ actor ComicTranslationCache {
         let payload = "v5|\(sourceLanguage)|\(targetLanguage)|\(engineId)|\(pageIdentifier)"
         let digest = SHA256.hash(data: Data(payload.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Returns a cached translation result from the in-memory snapshot synchronously without awaiting the cache actor.
+    nonisolated func cachedResultInMemory(forKey key: String) -> PageTranslationResult? {
+        syncSnapshot.get(key)
     }
 
     /// Returns a cached translation result from memory or disk, updating LRU order on hit.
@@ -77,6 +113,7 @@ actor ComicTranslationCache {
     /// Removes a single cached page from memory and disk.
     func remove(forKey key: String) {
         memoryCache.removeValue(forKey: key)
+        syncSnapshot.remove(forKey: key)
         if let index = accessOrder.firstIndex(of: key) {
             accessOrder.remove(at: index)
         }
@@ -95,6 +132,7 @@ actor ComicTranslationCache {
     func clearAll() async {
         memoryCache.removeAll()
         accessOrder.removeAll()
+        syncSnapshot.removeAll()
 
         if FileManager.default.fileExists(atPath: directoryURL.path) {
             do {
@@ -163,11 +201,13 @@ actor ComicTranslationCache {
 
     private func insertIntoMemoryCache(_ result: PageTranslationResult, forKey key: String) {
         memoryCache[key] = result
+        syncSnapshot.set(result, forKey: key)
         touchAccessOrder(forKey: key)
 
         while accessOrder.count > Self.maxMemoryEntries {
             let evictedKey = accessOrder.removeFirst()
             memoryCache.removeValue(forKey: evictedKey)
+            syncSnapshot.remove(forKey: evictedKey)
         }
     }
 }

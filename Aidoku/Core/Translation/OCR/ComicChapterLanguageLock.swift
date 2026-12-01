@@ -9,6 +9,36 @@ import Foundation
 
 /// Caches per-chapter comic source language locks and manual overrides across pages.
 actor ComicChapterLanguageLock {
+    private final class OverrideSnapshot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var overrides: [String: ComicSourceLanguage] = [:]
+
+        func get(_ key: String) -> ComicSourceLanguage? {
+            lock.lock()
+            let value = overrides[key]
+            lock.unlock()
+            return value
+        }
+
+        func set(_ value: ComicSourceLanguage, forKey key: String) {
+            lock.lock()
+            overrides[key] = value
+            lock.unlock()
+        }
+
+        func remove(forKey key: String) {
+            lock.lock()
+            overrides.removeValue(forKey: key)
+            lock.unlock()
+        }
+
+        func removeAll() {
+            lock.lock()
+            overrides.removeAll()
+            lock.unlock()
+        }
+    }
+
     struct Entry: Sendable {
         var autoLockedLanguage: ComicSourceLanguage?
         var userOverride: ComicSourceLanguage?
@@ -21,6 +51,7 @@ actor ComicChapterLanguageLock {
     private let maxEntries: Int
     private var entries: [String: Entry] = [:]
     private var accessOrder: [String] = []
+    private let overrideSnapshot = OverrideSnapshot()
 
     init(maxEntries: Int = 24) {
         self.maxEntries = max(0, maxEntries)
@@ -31,7 +62,7 @@ actor ComicChapterLanguageLock {
         for chapterKey: String?,
         explicitChapterLanguage: String?
     ) -> String? {
-        let key = normalizedKey(chapterKey)
+        let key = Self.normalizedKey(chapterKey)
         if let key, let override = entries[key]?.userOverride {
             touchKey(key)
             return override.rawValue
@@ -55,7 +86,7 @@ actor ComicChapterLanguageLock {
         detectedLanguage: ComicSourceLanguage?,
         bubbles: [OCRTextBubble]
     ) {
-        guard let key = normalizedKey(chapterKey), let detectedLanguage else { return }
+        guard let key = Self.normalizedKey(chapterKey), let detectedLanguage else { return }
         if let existing = entries[key], existing.userOverride != nil {
             touchKey(key)
             return
@@ -102,7 +133,7 @@ actor ComicChapterLanguageLock {
 
     /// Sets or clears a manual source-language override for `chapterKey`.
     func setUserOverride(_ language: ComicSourceLanguage?, for chapterKey: String?) {
-        guard let key = normalizedKey(chapterKey) else { return }
+        guard let key = Self.normalizedKey(chapterKey) else { return }
 
         if let language {
             if var existing = entries[key] {
@@ -116,10 +147,12 @@ actor ComicChapterLanguageLock {
                     maxBubbleLetters: 0
                 )
             }
+            overrideSnapshot.set(language, forKey: key)
             touchKey(key)
             evictIfNeeded()
         } else if var existing = entries[key] {
             existing.userOverride = nil
+            overrideSnapshot.remove(forKey: key)
             if existing.autoLockedLanguage != nil {
                 entries[key] = existing
                 touchKey(key)
@@ -130,30 +163,37 @@ actor ComicChapterLanguageLock {
         }
     }
 
+    /// Returns the explicit user override from the synchronous snapshot without awaiting the actor.
+    nonisolated func cachedUserOverride(for chapterKey: String?) -> ComicSourceLanguage? {
+        guard let key = Self.normalizedKey(chapterKey) else { return nil }
+        return overrideSnapshot.get(key)
+    }
+
     /// Returns the active manual override or auto-locked language for `chapterKey`.
     func lockedLanguage(for chapterKey: String?) -> ComicSourceLanguage? {
-        guard let key = normalizedKey(chapterKey), let entry = entries[key] else { return nil }
+        guard let key = Self.normalizedKey(chapterKey), let entry = entries[key] else { return nil }
         touchKey(key)
         return entry.userOverride ?? entry.autoLockedLanguage
     }
 
     /// Returns `true` when `chapterKey` currently has an explicit user language override.
     func hasOverride(for chapterKey: String?) -> Bool {
-        guard let key = normalizedKey(chapterKey), let entry = entries[key] else { return false }
+        guard let key = Self.normalizedKey(chapterKey), let entry = entries[key] else { return false }
         return entry.userOverride != nil
     }
 
     /// Returns the explicit user source-language override for `chapterKey`, if any.
     func userOverride(for chapterKey: String?) -> ComicSourceLanguage? {
-        guard let key = normalizedKey(chapterKey), let entry = entries[key] else { return nil }
+        guard let key = Self.normalizedKey(chapterKey), let entry = entries[key] else { return nil }
         touchKey(key)
         return entry.userOverride
     }
 
     /// Clears all lock and override state for `chapterKey`.
     func clear(chapterKey: String?) {
-        guard let key = normalizedKey(chapterKey) else { return }
+        guard let key = Self.normalizedKey(chapterKey) else { return }
         entries.removeValue(forKey: key)
+        overrideSnapshot.remove(forKey: key)
         accessOrder.removeAll { $0 == key }
     }
 
@@ -161,9 +201,10 @@ actor ComicChapterLanguageLock {
     func clearAll() {
         entries.removeAll()
         accessOrder.removeAll()
+        overrideSnapshot.removeAll()
     }
 
-    private func normalizedKey(_ chapterKey: String?) -> String? {
+    private nonisolated static func normalizedKey(_ chapterKey: String?) -> String? {
         guard
             let trimmed = chapterKey?.trimmingCharacters(in: .whitespacesAndNewlines),
             !trimmed.isEmpty
@@ -182,6 +223,7 @@ actor ComicChapterLanguageLock {
         while accessOrder.count > maxEntries && !accessOrder.isEmpty {
             let oldestKey = accessOrder.removeFirst()
             entries.removeValue(forKey: oldestKey)
+            overrideSnapshot.remove(forKey: oldestKey)
         }
     }
 }

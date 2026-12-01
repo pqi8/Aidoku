@@ -17,6 +17,7 @@ struct TranslationSettings: Sendable {
             remoteModel,
             remoteAPIKey,
             skipEnglishChapters,
+            pretranslateChapter,
             overlayOpacity,
             fontScale,
             overlayPadding,
@@ -36,6 +37,7 @@ struct TranslationSettings: Sendable {
     let remoteModel = SettingsKey<String>("Translation.remoteModel", default: "glm-4.7-flash:latest")
     let remoteAPIKey = SettingsKey<String>("Translation.remoteAPIKey", default: "")
     let skipEnglishChapters = SettingsKey<Bool>("Translation.skipEnglishChapters", default: false)
+    let pretranslateChapter = SettingsKey<Bool>("Translation.pretranslateChapter", default: true)
     let overlayOpacity = SettingsKey<Double>("Translation.overlayOpacity", default: 0.96)
     let fontScale = SettingsKey<Double>("Translation.fontScale", default: 1)
     let overlayPadding = SettingsKey<Double>("Translation.overlayPadding", default: 4)

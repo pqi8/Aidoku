@@ -289,3 +289,17 @@ enum ComicTranslationError: Error, LocalizedError, Sendable {
         }
     }
 }
+
+extension Page {
+    func comicTranslationIdentifier(fallbackImage: UIImage? = nil) -> String {
+        let base = "\(sourceId)|\(chapterId)|\(index)|\(imageURL ?? zipURL ?? "")"
+        if imageURL == nil, zipURL == nil, base64 == nil, let fallbackImage {
+            return "\(base)|mem:\(ObjectIdentifier(fallbackImage).hashValue)"
+        }
+        return base
+    }
+
+    var comicTranslationChapterIdentifier: String {
+        "\(sourceId)|\(chapterId)"
+    }
+}

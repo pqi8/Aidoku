@@ -959,6 +959,11 @@
 "TRANSLATION_LANG_SPANISH" = "Spanish";
 "TRANSLATION_SKIP_ENGLISH" = "Skip English Chapters";
 "TRANSLATION_SKIP_ENGLISH_INFO" = "Skip automatic translation for chapters tagged as English.";
+"TRANSLATION_PRETRANSLATE_CHAPTER" = "Pre-translate Whole Chapter";
+"TRANSLATION_PRETRANSLATE_CHAPTER_INFO" = "Continuously translate upcoming pages in the background for smooth scrolling.";
+"TRANSLATION_TRANSLATE_CHAPTER" = "Translate Whole Chapter";
+"TRANSLATION_STOP_CHAPTER_TRANSLATION" = "Stop Chapter Translation";
+"TRANSLATION_CHAPTER_PROGRESS_FORMAT" = "Translating %i / %i";
 "TRANSLATION_OVERLAY_OPACITY" = "Overlay Opacity";
 "TRANSLATION_FONT_SCALE" = "Font Scale";
 "TRANSLATION_OVERLAY_PADDING" = "Overlay Padding";

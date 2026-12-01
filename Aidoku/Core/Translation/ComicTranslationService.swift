@@ -122,7 +122,7 @@ actor ComicTranslationService {
         )
 
         guard !extracted.bubbles.isEmpty, let detectedLanguage = extracted.detectedLanguage else {
-            return PageTranslationResult(
+            let emptyResult = PageTranslationResult(
                 cacheKey: primaryKey,
                 engineId: primary.id,
                 sourceLanguage: extracted.detectedLanguage?.rawValue ?? "none",
@@ -130,6 +130,8 @@ actor ComicTranslationService {
                 bubbles: [],
                 createdAt: Date()
             )
+            await cache.store(emptyResult)
+            return emptyResult
         }
 
         let recentHistory = recentLines(forChapterKey: chapterKey)

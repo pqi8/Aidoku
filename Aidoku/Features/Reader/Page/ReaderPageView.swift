@@ -701,16 +701,7 @@ extension ReaderPageView {
 extension ReaderPageView {
     private var pageTranslationIdentifier: String? {
         guard let currentPage else { return nil }
-        let base = "\(currentPage.sourceId)|\(currentPage.chapterId)|\(currentPage.index)|\(currentPage.imageURL ?? currentPage.zipURL ?? "")"
-        if
-            currentPage.imageURL == nil,
-            currentPage.zipURL == nil,
-            currentPage.base64 == nil,
-            let image = currentPage.image ?? imageView.image
-        {
-            return "\(base)|mem:\(ObjectIdentifier(image).hashValue)"
-        }
-        return base
+        return currentPage.comicTranslationIdentifier(fallbackImage: currentPage.image ?? imageView.image)
     }
 
     func setComicTranslationActive(_ active: Bool) {
@@ -780,13 +771,29 @@ extension ReaderPageView {
             return
         }
 
+        let chapterIdentifier = currentPage?.comicTranslationChapterIdentifier
+        if !force {
+            let overrideLang = ComicChapterLanguageLock.shared.cachedUserOverride(for: chapterIdentifier)?.rawValue ?? "auto"
+            let fastCacheKey = ComicTranslationService.shared.cacheKey(
+                for: pageIdentifier,
+                mode: mode,
+                sourceLanguage: overrideLang
+            )
+            if let cached = ComicTranslationCache.shared.cachedResultInMemory(forKey: fastCacheKey) {
+                translationGeneration += 1
+                translationTask?.cancel()
+                translationTask = nil
+                handleComicTranslationState(.translated(cached), engineSignature: signature, imageSize: image.size)
+                return
+            }
+        }
+
         translationGeneration += 1
         let generation = translationGeneration
         translationTask?.cancel()
         translationTask = nil
         activeTranslationEngineSignature = signature
 
-        let chapterIdentifier = currentPage.map { "\($0.sourceId)|\($0.chapterId)" }
         let context = PageTranslationContext(
             pageIdentifier: pageIdentifier,
             chapterIdentifier: chapterIdentifier,

@@ -886,6 +886,12 @@ extension Settings {
                     title: NSLocalizedString("TRANSLATION_SKIP_ENGLISH"),
                     notification: Notification.Name.translationSettingsChanged.rawValue,
                     value: .toggle(.init(subtitle: NSLocalizedString("TRANSLATION_SKIP_ENGLISH_INFO")))
+                ),
+                .init(
+                    key: AppSettings.translation.pretranslateChapter.key,
+                    title: NSLocalizedString("TRANSLATION_PRETRANSLATE_CHAPTER"),
+                    notification: Notification.Name.translationSettingsChanged.rawValue,
+                    value: .toggle(.init(subtitle: NSLocalizedString("TRANSLATION_PRETRANSLATE_CHAPTER_INFO")))
                 )
             ]))
         ),

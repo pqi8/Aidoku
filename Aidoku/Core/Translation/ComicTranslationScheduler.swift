@@ -19,6 +19,100 @@ enum ComicTranslationScheduler {
         }
     }
 
+    static func translate(
+        image: UIImage,
+        context: PageTranslationContext,
+        mode: TranslationEngineMode,
+        priority: Priority,
+        forceRefresh: Bool = false,
+        service: ComicTranslationService = .shared,
+        cache: ComicTranslationCache = .shared,
+        languageLock: ComicChapterLanguageLock = .shared
+    ) async throws -> PageTranslationResult {
+        try Task.checkCancellation()
+        let pageIdentifier = context.pageIdentifier
+        let chapterKey = context.chapterIdentifier ?? ComicTranslationService.deriveChapterKey(from: pageIdentifier)
+        let overrideLanguage = await languageLock.userOverride(for: chapterKey)?.rawValue ?? "auto"
+        let cacheKey = service.cacheKey(
+            for: pageIdentifier,
+            mode: mode,
+            sourceLanguage: overrideLanguage
+        )
+
+        if !forceRefresh, let cached = await cache.result(forKey: cacheKey) {
+            return cached
+        }
+        if forceRefresh {
+            await service.invalidateCache(
+                pageIdentifier: pageIdentifier,
+                mode: mode,
+                sourceLanguage: overrideLanguage
+            )
+        }
+
+        try Task.checkCancellation()
+
+        let lease = await ComicTranslationInFlightStore.shared.acquireOrStart(
+            cacheKey: cacheKey,
+            forceRefresh: forceRefresh
+        ) {
+            try await ComicTranslationQueue.shared.withPermit(priority: priority) {
+                try Task.checkCancellation()
+                return try await service.translatePage(
+                    image: image,
+                    context: context,
+                    mode: mode,
+                    forceRefresh: forceRefresh
+                )
+            }
+        }
+
+        let waiterBridge = InFlightWaiterBridge()
+        let relayTask = Task<Void, Never> {
+            do {
+                let value = try await lease.task.value
+                waiterBridge.resolve(.success(value))
+            } catch {
+                waiterBridge.resolve(.failure(error))
+            }
+        }
+
+        do {
+            let result = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    waiterBridge.install(continuation)
+                }
+            } onCancel: {
+                waiterBridge.resolve(.failure(CancellationError()))
+                Task {
+                    await ComicTranslationInFlightStore.shared.releaseWaiter(
+                        cacheKey: cacheKey,
+                        token: lease.token,
+                        waiterId: lease.waiterId,
+                        cancelIfLast: true
+                    )
+                }
+            }
+            relayTask.cancel()
+            await ComicTranslationInFlightStore.shared.releaseWaiter(
+                cacheKey: cacheKey,
+                token: lease.token,
+                waiterId: lease.waiterId,
+                cancelIfLast: false
+            )
+            return result
+        } catch {
+            relayTask.cancel()
+            await ComicTranslationInFlightStore.shared.releaseWaiter(
+                cacheKey: cacheKey,
+                token: lease.token,
+                waiterId: lease.waiterId,
+                cancelIfLast: true
+            )
+            throw error
+        }
+    }
+
     static func schedule(
         image: UIImage,
         context: PageTranslationContext,
@@ -44,27 +138,19 @@ enum ComicTranslationScheduler {
                     await onStateChange(.translated(cached))
                     return
                 }
-            } else {
-                await ComicTranslationService.shared.invalidateCache(
-                    pageIdentifier: pageIdentifier,
-                    mode: mode,
-                    sourceLanguage: overrideLanguage
-                )
             }
 
             guard !Task.isCancelled else { return }
             await onStateChange(.translating)
 
             do {
-                let result = try await ComicTranslationQueue.shared.withPermit(priority: priority) {
-                    try Task.checkCancellation()
-                    return try await ComicTranslationService.shared.translatePage(
-                        image: image,
-                        context: context,
-                        mode: mode,
-                        forceRefresh: forceRefresh
-                    )
-                }
+                let result = try await translate(
+                    image: image,
+                    context: context,
+                    mode: mode,
+                    priority: priority,
+                    forceRefresh: forceRefresh
+                )
                 guard !Task.isCancelled else { return }
                 await onStateChange(.translated(result))
             } catch is CancellationError, ComicTranslationError.cancelled {
@@ -79,6 +165,105 @@ enum ComicTranslationScheduler {
                 guard !Task.isCancelled else { return }
                 await onStateChange(.failed(error.localizedDescription))
             }
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+private actor ComicTranslationInFlightStore {
+    static let shared = ComicTranslationInFlightStore()
+
+    struct Lease: Sendable {
+        let token: UUID
+        let waiterId: UUID
+        let task: Task<PageTranslationResult, Error>
+    }
+
+    private struct Entry {
+        let token: UUID
+        let task: Task<PageTranslationResult, Error>
+        var activeWaiters: Set<UUID>
+    }
+
+    private var entries: [String: Entry] = [:]
+
+    func acquireOrStart(
+        cacheKey: String,
+        forceRefresh: Bool,
+        operation: @escaping @Sendable () async throws -> PageTranslationResult
+    ) -> Lease {
+        let waiterId = UUID()
+        if !forceRefresh, var existing = entries[cacheKey] {
+            existing.activeWaiters.insert(waiterId)
+            entries[cacheKey] = existing
+            return Lease(token: existing.token, waiterId: waiterId, task: existing.task)
+        }
+
+        let token = UUID()
+        let task = Task<PageTranslationResult, Error> {
+            defer {
+                Task {
+                    await self.finish(cacheKey: cacheKey, token: token)
+                }
+            }
+            return try await operation()
+        }
+        entries[cacheKey] = Entry(token: token, task: task, activeWaiters: [waiterId])
+        return Lease(token: token, waiterId: waiterId, task: task)
+    }
+
+    func releaseWaiter(
+        cacheKey: String,
+        token: UUID,
+        waiterId: UUID,
+        cancelIfLast: Bool
+    ) {
+        guard var entry = entries[cacheKey], entry.token == token else { return }
+        entry.activeWaiters.remove(waiterId)
+        if cancelIfLast && entry.activeWaiters.isEmpty {
+            entries.removeValue(forKey: cacheKey)
+            entry.task.cancel()
+        } else {
+            entries[cacheKey] = entry
+        }
+    }
+
+    private func finish(cacheKey: String, token: UUID) {
+        guard let entry = entries[cacheKey], entry.token == token else { return }
+        entries.removeValue(forKey: cacheKey)
+    }
+}
+
+private final class InFlightWaiterBridge: @unchecked Sendable {
+    private enum State {
+        case waiting(CheckedContinuation<PageTranslationResult, Error>?)
+        case resolved(Result<PageTranslationResult, Error>)
+    }
+
+    private let lock = NSLock()
+    private var state: State = .waiting(nil)
+
+    func install(_ continuation: CheckedContinuation<PageTranslationResult, Error>) {
+        lock.lock()
+        switch state {
+            case .waiting:
+                state = .waiting(continuation)
+                lock.unlock()
+            case let .resolved(result):
+                lock.unlock()
+                continuation.resume(with: result)
+        }
+    }
+
+    func resolve(_ result: Result<PageTranslationResult, Error>) {
+        lock.lock()
+        switch state {
+            case let .waiting(continuation):
+                state = .resolved(result)
+                lock.unlock()
+                continuation?.resume(with: result)
+            case .resolved:
+                lock.unlock()
         }
     }
 }

@@ -584,6 +584,13 @@ extension ReaderWebtoonPageNode {
                     }
                 }
 
+                if #available(iOS 18.0, *), self.isComicTranslationActive {
+                    self.scheduleComicTranslation(priority: self.isVisible ? .visible : .preload, force: false)
+                } else if !self.isComicTranslationActive {
+                    self.translationOverlayController.setVisible(false, animated: false)
+                }
+                self.layoutComicTranslationOverlays()
+
                 if
                     #available(iOS 16.0, *),
                     UserDefaults.standard.bool(forKey: "Reader.liveText"),
@@ -600,13 +607,6 @@ extension ReaderWebtoonPageNode {
                     hasScheduledDictionaryTextAnalysis = true
                     scheduleDictionaryTextAnalysis()
                 }
-
-                if #available(iOS 18.0, *), self.isVisible, self.isComicTranslationActive {
-                    self.scheduleComicTranslation(priority: .visible, force: false)
-                } else if !self.isComicTranslationActive {
-                    self.translationOverlayController.setVisible(false, animated: false)
-                }
-                self.layoutComicTranslationOverlays()
             }
         } else if let text {
             progressNode.isHidden = true
@@ -844,7 +844,7 @@ extension ReaderWebtoonPageNode {
 // MARK: - Comic Translation
 extension ReaderWebtoonPageNode {
     private var pageTranslationIdentifier: String {
-        "\(page.sourceId)|\(page.chapterId)|\(page.index)|\(page.imageURL ?? page.zipURL ?? "")"
+        page.comicTranslationIdentifier(fallbackImage: page.image ?? image)
     }
 
     @MainActor
@@ -956,6 +956,24 @@ extension ReaderWebtoonPageNode {
 
         mountTranslationOverlayContainerIfNeeded()
 
+        let pageIdentifier = pageTranslationIdentifier
+        let chapterIdentifier = page.comicTranslationChapterIdentifier
+        if !force {
+            let overrideLang = ComicChapterLanguageLock.shared.cachedUserOverride(for: chapterIdentifier)?.rawValue ?? "auto"
+            let fastCacheKey = ComicTranslationService.shared.cacheKey(
+                for: pageIdentifier,
+                mode: mode,
+                sourceLanguage: overrideLang
+            )
+            if let cached = ComicTranslationCache.shared.cachedResultInMemory(forKey: fastCacheKey) {
+                translationGeneration += 1
+                translationTask?.cancel()
+                translationTask = nil
+                handleComicTranslationState(.translated(cached), engineSignature: signature, imageSize: image.size)
+                return
+            }
+        }
+
         translationGeneration += 1
         let generation = translationGeneration
         translationTask?.cancel()
@@ -963,8 +981,6 @@ extension ReaderWebtoonPageNode {
         activeTranslationEngineSignature = signature
         activeTranslationPriorityRaw = priority.rawValue
 
-        let pageIdentifier = pageTranslationIdentifier
-        let chapterIdentifier = "\(page.sourceId)|\(page.chapterId)"
         let context = PageTranslationContext(
             pageIdentifier: pageIdentifier,
             chapterIdentifier: chapterIdentifier,
