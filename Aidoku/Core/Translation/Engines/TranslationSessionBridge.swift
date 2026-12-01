@@ -240,18 +240,23 @@ struct TranslationSessionHostView: View {
     }
 
     var body: some View {
-        Color.clear
-            .frame(width: 1, height: 1)
-            .allowsHitTesting(false)
-            .onAppear {
-                bridge.registerHost()
+        ZStack {
+            Color.clear
+            if let config = bridge.configuration {
+                Color.clear
+                    .translationTask(config) { session in
+                        await bridge.handleSession(session)
+                    }
             }
-            .onDisappear {
-                bridge.unregisterHost()
-            }
-            .translationTask(bridge.configuration) { session in
-                await bridge.handleSession(session)
-            }
+        }
+        .frame(width: 1, height: 1)
+        .allowsHitTesting(false)
+        .onAppear {
+            bridge.registerHost()
+        }
+        .onDisappear {
+            bridge.unregisterHost()
+        }
     }
 }
 #endif

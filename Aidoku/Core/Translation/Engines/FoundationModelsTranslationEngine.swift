@@ -152,9 +152,11 @@ struct FoundationModelsTranslationEngine: ComicTranslationEngine {
         instructions: String,
         previousLines: [String]
     ) async throws -> [String] {
-        var translated: [String] = []
+        var translated: [String?] = []
         translated.reserveCapacity(chunk.count)
         var rollingContext = previousLines
+        var succeededCount = 0
+        var lastError: Error?
 
         for bubble in chunk {
             try Task.checkCancellation()
@@ -168,22 +170,45 @@ struct FoundationModelsTranslationEngine: ComicTranslationEngine {
                 )
                 let cleaned = Self.cleanTranslation(response.content.translation)
                 guard !cleaned.isEmpty else {
-                    throw ComicTranslationError.translationFailed(
+                    translated.append(nil)
+                    lastError = ComicTranslationError.translationFailed(
                         "On-device LLM returned an empty comic bubble translation."
                     )
+                    continue
                 }
                 translated.append(cleaned)
+                succeededCount += 1
                 rollingContext = Array((rollingContext + [cleaned]).suffix(Self.maxContextLines))
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let generationError as LanguageModelSession.GenerationError {
+                translated.append(nil)
+                if case .assetsUnavailable = generationError {
+                    lastError = ComicTranslationError.appleIntelligenceUnavailable(generationError.localizedDescription)
+                } else {
+                    lastError = ComicTranslationError.translationFailed(generationError.localizedDescription)
+                }
             } catch let error as ComicTranslationError {
-                throw error
+                if case .cancelled = error {
+                    throw error
+                }
+                translated.append(nil)
+                lastError = error
             } catch {
-                throw ComicTranslationError.translationFailed(error.localizedDescription)
+                translated.append(nil)
+                lastError = ComicTranslationError.translationFailed(error.localizedDescription)
             }
         }
 
-        return translated
+        guard succeededCount > 0 else {
+            throw lastError ?? ComicTranslationError.translationFailed(
+                "On-device LLM failed to translate all bubbles in chunk."
+            )
+        }
+
+        return zip(chunk, translated).map { bubble, text in
+            text ?? bubble.text
+        }
     }
 
     private func buildInstructions(

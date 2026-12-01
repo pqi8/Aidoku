@@ -812,8 +812,10 @@ extension ReaderPageView {
         switch state {
             case .idle:
                 translationOverlayController.setTranslating(false)
+                onComicTranslationStateChange?(state)
             case .translating:
                 translationOverlayController.setTranslating(true)
+                onComicTranslationStateChange?(state)
             case let .translated(result):
                 translationTask = nil
                 activeTranslationEngineMode = nil

@@ -127,6 +127,35 @@ import UIKit
         #expect(!ComicLanguageDetector.shouldIncludeBubble("English only", pageLanguage: .chineseSimplified))
     }
 
+    @Test("Preserves Spanish dialogue on mixed Korean/Japanese scanlations while rejecting English+SFX")
+    func detectsMixedScriptSpanishScanlationsAndRejectsEnglish() {
+        let spanishKorean = ComicLanguageDetector.detectBubbleLanguages(
+            bubbles: ["fue mejor que conmigo", "¡No puede ser!", "두근"]
+        )
+        #expect(spanishKorean.dominant == .spanish)
+        #expect(spanishKorean.perBubble[0] == .spanish)
+        #expect(spanishKorean.perBubble[1] == .spanish)
+
+        let spanishJapaneseAllCaps = ComicLanguageDetector.detectBubbleLanguages(
+            bubbles: ["FUE MEJOR QUE CONMIGO", "VAMOS A VER", "ドン"]
+        )
+        #expect(spanishJapaneseAllCaps.dominant == .spanish)
+        #expect(spanishJapaneseAllCaps.perBubble[0] == .spanish)
+        #expect(spanishJapaneseAllCaps.perBubble[1] == .spanish)
+
+        let spanishWithEnglishSFX = ComicLanguageDetector.detectBubbleLanguages(
+            bubbles: ["FUE MEJOR QUE CONMIGO", "CRASH!", "BOOM!"]
+        )
+        #expect(spanishWithEnglishSFX.dominant == .spanish)
+        #expect(spanishWithEnglishSFX.perBubble[0] == .spanish)
+
+        let englishWithJapaneseSFX = ComicLanguageDetector.detectBubbleLanguages(
+            bubbles: ["Wait a second! What happened here?", "I don't know.", "ドン"]
+        )
+        #expect(englishWithJapaneseSFX.dominant == nil)
+        #expect(englishWithJapaneseSFX.perBubble.isEmpty)
+    }
+
     @Test("Rejects English comic pages so English comics are not translated")
     func rejectsEnglishPages() {
         let englishBubbles = ["Wait a second! What happened here?", "I don't know."]
@@ -718,8 +747,8 @@ import UIKit
         #expect(afterClearStats.totalBytes == 0)
     }
 
-    @Test("makeCacheKey defaults to v2 auto-detected source language")
-    func cacheKeyDefaultsToAutoV2() {
+    @Test("makeCacheKey defaults to v3 auto-detected source language")
+    func cacheKeyDefaultsToAutoV3() {
         let defaultKey = ComicTranslationCache.makeCacheKey(
             pageIdentifier: "series/ch1/p1",
             engineId: "mock-engine"
@@ -735,12 +764,12 @@ import UIKit
             engineId: "mock-engine",
             sourceLanguage: "ko"
         )
-        let expectedV2Digest = SHA256.hash(data: Data("v2|auto|en|mock-engine|series/ch1/p1".utf8))
+        let expectedV3Digest = SHA256.hash(data: Data("v3|auto|en|mock-engine|series/ch1/p1".utf8))
             .map { String(format: "%02x", $0) }
             .joined()
 
         #expect(defaultKey == explicitAutoKey)
-        #expect(defaultKey == expectedV2Digest)
+        #expect(defaultKey == expectedV3Digest)
         #expect(defaultKey != explicitKoreanKey)
     }
 }

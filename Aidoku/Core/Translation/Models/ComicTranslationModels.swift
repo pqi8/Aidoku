@@ -187,6 +187,25 @@ struct OCRTextBubble: Equatable, Sendable {
     let backgroundColor: RGBAColor
     let textColor: RGBAColor
     let isArtworkBackdrop: Bool
+    let sourceLanguage: ComicSourceLanguage
+
+    init(
+        id: Int,
+        text: String,
+        normalizedRect: NormalizedRect,
+        backgroundColor: RGBAColor,
+        textColor: RGBAColor,
+        isArtworkBackdrop: Bool,
+        sourceLanguage: ComicSourceLanguage = .korean
+    ) {
+        self.id = id
+        self.text = text
+        self.normalizedRect = normalizedRect
+        self.backgroundColor = backgroundColor
+        self.textColor = textColor
+        self.isArtworkBackdrop = isArtworkBackdrop
+        self.sourceLanguage = sourceLanguage
+    }
 }
 
 struct TranslatedBubble: Codable, Equatable, Sendable {

@@ -26,13 +26,12 @@ struct TranslationSettingsDetailView: View {
     #endif
 
     var body: some View {
-        withPackDownloadTask(
-            List {
-                statusSection
-                offlinePacksSection
-                cacheSection
-            }
-        )
+        List {
+            statusSection
+            offlinePacksSection
+            cacheSection
+        }
+        .background { packDownloadHost }
         .navigationTitle(NSLocalizedString("TRANSLATION_STATUS_AND_CACHE"))
         .navigationBarTitleDisplayMode(.inline)
         .task {
@@ -123,7 +122,7 @@ struct TranslationSettingsDetailView: View {
             Text(
                 String(
                     format: NSLocalizedString("TRANSLATION_CACHE_STATS"),
-                    cacheStats.pageCount,
+                    Int32(clamping: cacheStats.pageCount),
                     ByteCountFormatter.string(fromByteCount: Int64(cacheStats.totalBytes), countStyle: .file)
                 )
             )
@@ -133,7 +132,6 @@ struct TranslationSettingsDetailView: View {
                 Task {
                     isClearingCache = true
                     await ComicTranslationCache.shared.clearAll()
-                    NotificationCenter.default.post(name: .translationCacheCleared, object: nil)
                     cacheStats = await ComicTranslationCache.shared.stats()
                     isClearingCache = false
                 }
@@ -151,32 +149,41 @@ struct TranslationSettingsDetailView: View {
     }
 
     @ViewBuilder
-    private func withPackDownloadTask<Content: View>(_ content: Content) -> some View {
+    private var packDownloadHost: some View {
         #if canImport(Translation)
-        content
-            .translationTask(downloadConfig) { session in
-                await MainActor.run {
-                    downloadError = nil
+        if let downloadConfig {
+            Color.clear
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+                .translationTask(downloadConfig) { session in
+                    await runPackDownload(session: session)
                 }
-                do {
-                    try await session.prepareTranslation()
-                } catch {
-                    if !(error is CancellationError) {
-                        await MainActor.run {
-                            downloadError = error.localizedDescription
-                        }
-                    }
-                }
-                await refreshStatus()
-                await MainActor.run {
-                    downloadingLanguage = nil
-                    downloadConfig = nil
-                }
-            }
-        #else
-        content
+        }
         #endif
     }
+
+    #if canImport(Translation)
+    @available(iOS 18.0, *)
+    private func runPackDownload(session: TranslationSession) async {
+        await MainActor.run {
+            downloadError = nil
+        }
+        do {
+            try await session.prepareTranslation()
+        } catch {
+            if !(error is CancellationError) {
+                await MainActor.run {
+                    downloadError = error.localizedDescription
+                }
+            }
+        }
+        await refreshStatus()
+        await MainActor.run {
+            downloadingLanguage = nil
+            downloadConfig = nil
+        }
+    }
+    #endif
 
     private var llmStatusText: String {
         switch llmStatus {
@@ -195,14 +202,32 @@ struct TranslationSettingsDetailView: View {
 
     @MainActor
     private func refreshAll() async {
-        await refreshStatus()
-        await refreshCacheStats()
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                await refreshCacheStats()
+            }
+            group.addTask {
+                await refreshStatus()
+            }
+        }
     }
 
     @MainActor
     private func refreshStatus() async {
-        llmStatus = ComicTranslationCapabilities.appleIntelligenceStatus()
-        packStatuses = await ComicTranslationCapabilities.allPackStatuses()
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                let status = await ComicTranslationCapabilities.appleIntelligenceStatusAsync()
+                await MainActor.run {
+                    llmStatus = status
+                }
+            }
+            group.addTask {
+                let statuses = await ComicTranslationCapabilities.allPackStatuses()
+                await MainActor.run {
+                    packStatuses = statuses
+                }
+            }
+        }
     }
 
     @MainActor

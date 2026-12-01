@@ -9,6 +9,33 @@ import Foundation
 import NaturalLanguage
 
 enum ComicLanguageDetector {
+    struct BubbleLanguageDetection: Equatable, Sendable {
+        let dominant: ComicSourceLanguage?
+        let perBubble: [Int: ComicSourceLanguage]
+    }
+
+    private enum ScriptCategory {
+        case hangul
+        case kana
+        case cjk
+        case latin
+    }
+
+    private struct AnalyzedBubble {
+        let index: Int
+        let text: String
+        let hangulCount: Int
+        let kanaCount: Int
+        let cjkCount: Int
+        let latinCount: Int
+        let category: ScriptCategory?
+    }
+
+    private struct SpanishEnglishScores {
+        let es: Double
+        let en: Double
+    }
+
     private static let spanishDiacritics: Set<Character> = Set("¿¡ñÑáéíóúüÁÉÍÓÚÜ")
     private static let domainRegex = try? NSRegularExpression(
         pattern: #"^[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|net|org|io|tv|kr|jp|es)([/?#].*)?$"#,
@@ -53,88 +80,128 @@ enum ComicLanguageDetector {
         return looksLikeURLOrDomain(trimmed)
     }
 
+    /// Returns `true` when non-noise Latin bubbles appear to be Spanish rather than English or indeterminate text.
+    static func detectSpanishInLatinBubbles(
+        _ latinBubbles: [String],
+        chapterLanguageHint: String? = nil
+    ) -> Bool {
+        let validBubbles = latinBubbles.filter { !isNoiseOrNonTranslatable($0) }
+        guard !validBubbles.isEmpty else { return false }
+
+        let hasSpanishHint = ComicSourceLanguage.from(chapterLanguage: chapterLanguageHint) == .spanish
+        var diacriticBubbles = 0
+        var spanishBubbleCount = 0
+        var englishBubbleCount = 0
+
+        for bubble in validBubbles {
+            if containsSpanishDiacritics(bubble) {
+                diacriticBubbles += 1
+            }
+
+            let words = bubble.split(whereSeparator: \.isWhitespace)
+            guard words.count >= 2 else { continue }
+
+            let scores = bestSpanishEnglishScores(for: bubble, hasSpanishHint: hasSpanishHint)
+            if scores.es > scores.en && scores.es >= 0.6 {
+                spanishBubbleCount += 1
+            } else if scores.en > scores.es && scores.en >= 0.7 {
+                englishBubbleCount += 1
+            }
+        }
+
+        let joined = validBubbles.joined(separator: " ")
+        let joinedScores = bestSpanishEnglishScores(for: joined, hasSpanishHint: hasSpanishHint)
+
+        if diacriticBubbles > 0 && englishBubbleCount <= diacriticBubbles && joinedScores.en < 0.8 {
+            return true
+        }
+        if spanishBubbleCount > 0 && spanishBubbleCount >= englishBubbleCount {
+            return true
+        }
+        if joinedScores.es >= 0.45 && joinedScores.es >= joinedScores.en {
+            return true
+        }
+        if hasSpanishHint && joinedScores.en < 0.8 {
+            return true
+        }
+        return false
+    }
+
+    /// Detects the dominant translatable language and per-bubble source languages across OCR bubbles on a page.
+    static func detectBubbleLanguages(
+        bubbles: [String],
+        chapterLanguageHint: String? = nil
+    ) -> BubbleLanguageDetection {
+        let analyzed = bubbles.enumerated().compactMap { index, text -> AnalyzedBubble? in
+            guard !isNoiseOrNonTranslatable(text) else { return nil }
+            return analyzeBubble(index: index, text: text)
+        }
+        guard !analyzed.isEmpty else {
+            return BubbleLanguageDetection(dominant: nil, perBubble: [:])
+        }
+
+        var totalHangul = 0
+        var totalKana = 0
+        var totalCJK = 0
+        var totalLatin = 0
+        var latinBubbleTexts: [String] = []
+        var cjkBubbleTexts: [String] = []
+
+        for entry in analyzed {
+            totalHangul += entry.hangulCount
+            totalKana += entry.kanaCount
+            totalCJK += entry.cjkCount
+            totalLatin += entry.latinCount
+
+            switch entry.category {
+                case .latin:
+                    latinBubbleTexts.append(entry.text)
+                case .hangul, .kana, .cjk:
+                    cjkBubbleTexts.append(entry.text)
+                case nil:
+                    break
+            }
+        }
+
+        let isSpanishLatin = detectSpanishInLatinBubbles(
+            latinBubbleTexts,
+            chapterLanguageHint: chapterLanguageHint
+        )
+        let cjkWeight = (totalHangul + totalKana + totalCJK) * 3
+        let cjkLanguage = resolveCJKPageLanguage(
+            totalHangul: totalHangul,
+            totalKana: totalKana,
+            totalCJK: totalCJK,
+            cjkTexts: cjkBubbleTexts,
+            chapterLanguageHint: chapterLanguageHint
+        )
+
+        if isSpanishLatin {
+            let perBubble = mapSpanishPageBubbles(analyzed: analyzed, cjkLanguage: cjkLanguage)
+            let dominant: ComicSourceLanguage? = (totalLatin >= cjkWeight || cjkLanguage == nil)
+                ? .spanish
+                : cjkLanguage
+            return BubbleLanguageDetection(dominant: dominant, perBubble: perBubble)
+        }
+
+        if totalLatin > cjkWeight {
+            return BubbleLanguageDetection(dominant: nil, perBubble: [:])
+        }
+
+        if let cjkLanguage {
+            let perBubble = mapCJKPageBubbles(analyzed: analyzed, cjkLanguage: cjkLanguage)
+            return BubbleLanguageDetection(dominant: cjkLanguage, perBubble: perBubble)
+        }
+
+        return BubbleLanguageDetection(dominant: nil, perBubble: [:])
+    }
+
     /// Detects the dominant translatable comic language across OCR bubbles on a page.
     static func detectPageLanguage(
         bubbles: [String],
         chapterLanguageHint: String? = nil
     ) -> ComicSourceLanguage? {
-        let validBubbles = bubbles.filter { !isNoiseOrNonTranslatable($0) }
-        guard !validBubbles.isEmpty else { return nil }
-
-        var hangulCount = 0
-        var kanaCount = 0
-        var cjkCount = 0
-
-        for bubble in validBubbles {
-            for scalar in bubble.unicodeScalars {
-                if isHangulScalar(scalar) {
-                    hangulCount += 1
-                } else if isKanaScalar(scalar) {
-                    kanaCount += 1
-                } else if isCJKIdeographScalar(scalar) {
-                    cjkCount += 1
-                }
-            }
-        }
-
-        if hangulCount > 0 && hangulCount >= kanaCount {
-            return .korean
-        }
-
-        if kanaCount > 0 {
-            return .japanese
-        }
-
-        let hintLanguage = ComicSourceLanguage.from(chapterLanguage: chapterLanguageHint)
-
-        if cjkCount > 0 {
-            if
-                let hintLanguage,
-                hintLanguage == .japanese || hintLanguage == .chineseSimplified || hintLanguage == .chineseTraditional
-            {
-                return hintLanguage
-            }
-
-            let recognizer = NLLanguageRecognizer()
-            recognizer.languageConstraints = [.japanese, .simplifiedChinese, .traditionalChinese]
-            recognizer.processString(validBubbles.joined(separator: " "))
-
-            switch recognizer.dominantLanguage {
-                case .japanese:
-                    return .japanese
-                case .traditionalChinese:
-                    return .chineseTraditional
-                case .simplifiedChinese:
-                    return .chineseSimplified
-                default:
-                    return .chineseSimplified
-            }
-        }
-
-        let joined = validBubbles.joined(separator: " ")
-        guard containsLatinLetters(joined) else { return nil }
-
-        let recognizer = NLLanguageRecognizer()
-        recognizer.languageConstraints = [.spanish, .english]
-        if hintLanguage == .spanish {
-            recognizer.languageHints = [.spanish: 0.7, .english: 0.3]
-        }
-        recognizer.processString(joined)
-
-        let hypotheses = recognizer.languageHypotheses(withMaximum: 2)
-        let esScore = hypotheses[.spanish] ?? 0
-        let enScore = hypotheses[.english] ?? 0
-
-        if containsSpanishDiacritics(joined) && enScore < 0.75 {
-            return .spanish
-        }
-        if esScore >= 0.45 && esScore >= enScore {
-            return .spanish
-        }
-        if hintLanguage == .spanish && enScore < 0.8 {
-            return .spanish
-        }
-        return nil
+        detectBubbleLanguages(bubbles: bubbles, chapterLanguageHint: chapterLanguageHint).dominant
     }
 
     /// Returns `true` when `text` is non-noise and matches the target page's script.
@@ -170,6 +237,169 @@ enum ComicLanguageDetector {
             result.append(contentsOf: token)
         }
         return result
+    }
+
+    private static func bestSpanishEnglishScores(
+        for text: String,
+        hasSpanishHint: Bool
+    ) -> SpanishEnglishScores {
+        let raw = recognizeSpanishEnglish(text, hasSpanishHint: hasSpanishHint)
+        let loweredText = text.lowercased()
+        guard loweredText != text else { return raw }
+
+        let lowered = recognizeSpanishEnglish(loweredText, hasSpanishHint: hasSpanishHint)
+        return max(lowered.es, lowered.en) > max(raw.es, raw.en) ? lowered : raw
+    }
+
+    private static func recognizeSpanishEnglish(
+        _ text: String,
+        hasSpanishHint: Bool
+    ) -> SpanishEnglishScores {
+        let recognizer = NLLanguageRecognizer()
+        recognizer.languageConstraints = [.spanish, .english]
+        if hasSpanishHint {
+            recognizer.languageHints = [.spanish: 0.7, .english: 0.3]
+        }
+        recognizer.processString(text)
+        let hypotheses = recognizer.languageHypotheses(withMaximum: 2)
+        return SpanishEnglishScores(
+            es: hypotheses[.spanish] ?? 0,
+            en: hypotheses[.english] ?? 0
+        )
+    }
+
+    private static func analyzeBubble(index: Int, text: String) -> AnalyzedBubble {
+        var hangulCount = 0
+        var kanaCount = 0
+        var cjkCount = 0
+        var latinCount = 0
+
+        for scalar in text.unicodeScalars {
+            if isHangulScalar(scalar) {
+                hangulCount += 1
+            } else if isKanaScalar(scalar) {
+                kanaCount += 1
+            } else if isCJKIdeographScalar(scalar) {
+                cjkCount += 1
+            } else if isLatinLetterScalar(scalar) {
+                latinCount += 1
+            }
+        }
+
+        let category: ScriptCategory?
+        if hangulCount > 0 && hangulCount >= kanaCount {
+            category = .hangul
+        } else if kanaCount > 0 {
+            category = .kana
+        } else if cjkCount > 0 {
+            category = .cjk
+        } else if latinCount > 0 {
+            category = .latin
+        } else {
+            category = nil
+        }
+
+        return AnalyzedBubble(
+            index: index,
+            text: text,
+            hangulCount: hangulCount,
+            kanaCount: kanaCount,
+            cjkCount: cjkCount,
+            latinCount: latinCount,
+            category: category
+        )
+    }
+
+    private static func resolveCJKPageLanguage(
+        totalHangul: Int,
+        totalKana: Int,
+        totalCJK: Int,
+        cjkTexts: [String],
+        chapterLanguageHint: String?
+    ) -> ComicSourceLanguage? {
+        if totalHangul > 0 && totalHangul >= totalKana {
+            return .korean
+        }
+        if totalKana > 0 {
+            return .japanese
+        }
+        guard totalCJK > 0 else { return nil }
+
+        let hintLanguage = ComicSourceLanguage.from(chapterLanguage: chapterLanguageHint)
+        if
+            let hintLanguage,
+            hintLanguage == .japanese || hintLanguage == .chineseSimplified || hintLanguage == .chineseTraditional
+        {
+            return hintLanguage
+        }
+
+        let recognizer = NLLanguageRecognizer()
+        recognizer.languageConstraints = [.japanese, .simplifiedChinese, .traditionalChinese]
+        recognizer.processString(cjkTexts.joined(separator: " "))
+
+        switch recognizer.dominantLanguage {
+            case .japanese:
+                return .japanese
+            case .traditionalChinese:
+                return .chineseTraditional
+            case .simplifiedChinese:
+                return .chineseSimplified
+            default:
+                return .chineseSimplified
+        }
+    }
+
+    private static func mapSpanishPageBubbles(
+        analyzed: [AnalyzedBubble],
+        cjkLanguage: ComicSourceLanguage?
+    ) -> [Int: ComicSourceLanguage] {
+        var perBubble: [Int: ComicSourceLanguage] = [:]
+        for entry in analyzed {
+            let cjkScalarCount = entry.hangulCount + entry.kanaCount + entry.cjkCount
+            switch entry.category {
+                case .latin:
+                    perBubble[entry.index] = .spanish
+                case .hangul:
+                    if cjkScalarCount >= 2 {
+                        perBubble[entry.index] = .korean
+                    }
+                case .kana:
+                    if cjkScalarCount >= 2 {
+                        perBubble[entry.index] = .japanese
+                    }
+                case .cjk:
+                    if cjkScalarCount >= 2, let cjkLanguage {
+                        perBubble[entry.index] = cjkLanguage
+                    }
+                case nil:
+                    break
+            }
+        }
+        return perBubble
+    }
+
+    private static func mapCJKPageBubbles(
+        analyzed: [AnalyzedBubble],
+        cjkLanguage: ComicSourceLanguage
+    ) -> [Int: ComicSourceLanguage] {
+        var perBubble: [Int: ComicSourceLanguage] = [:]
+        for entry in analyzed {
+            let matchesScript: Bool
+            switch cjkLanguage {
+                case .korean:
+                    matchesScript = entry.category == .hangul
+                case .japanese:
+                    matchesScript = entry.category == .kana || entry.category == .cjk
+                case .chineseSimplified, .chineseTraditional:
+                    matchesScript = entry.category == .cjk
+                case .spanish:
+                    matchesScript = false
+            }
+            if matchesScript {
+                perBubble[entry.index] = cjkLanguage
+            }
+        }
+        return perBubble
     }
 
     private static func looksLikeURLOrDomain(_ text: String) -> Bool {

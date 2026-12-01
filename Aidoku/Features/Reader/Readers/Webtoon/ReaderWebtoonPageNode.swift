@@ -60,6 +60,7 @@ class ReaderWebtoonPageNode: BaseObservingCellNode {
     private let translationOverlayController = TranslationOverlayController()
     private var lastTranslatedEngineMode: TranslationEngineMode?
     private var activeTranslationEngineMode: TranslationEngineMode?
+    private var activeTranslationPriorityRaw: Int?
     private(set) var currentComicTranslationState: PageTranslationState?
     var comicTranslationRevision = 0
     var isComicTranslationActive = false
@@ -572,6 +573,16 @@ extension ReaderWebtoonPageNode {
                     }
                 }
                 self.mountTranslationOverlayContainerIfNeeded()
+                if case .translating = self.currentComicTranslationState {
+                    if self.isComicTranslationActive {
+                        self.translationOverlayController.setTranslating(true)
+                        if self.isVisible {
+                            self.onComicTranslationStateChange?(.translating)
+                        }
+                    } else {
+                        self.cancelComicTranslation(clearOverlay: false)
+                    }
+                }
 
                 if
                     #available(iOS 16.0, *),
@@ -896,15 +907,25 @@ extension ReaderWebtoonPageNode {
 
     @MainActor
     private func cancelComicTranslation(clearOverlay: Bool) {
+        var wasTranslating = false
+        if case .translating = currentComicTranslationState {
+            wasTranslating = true
+        }
         translationGeneration += 1
         translationTask?.cancel()
         translationTask = nil
         activeTranslationEngineMode = nil
+        activeTranslationPriorityRaw = nil
         translationOverlayController.setTranslating(false)
         if clearOverlay {
             lastTranslatedEngineMode = nil
             currentComicTranslationState = nil
             translationOverlayController.clear()
+        } else if wasTranslating {
+            currentComicTranslationState = .idle
+        }
+        if wasTranslating {
+            onComicTranslationStateChange?(.idle)
         }
     }
 
@@ -921,7 +942,9 @@ extension ReaderWebtoonPageNode {
 
         let mode = AppSettings.translation.engine.get()
         if !force, translationTask != nil, activeTranslationEngineMode == mode {
-            return
+            if priority.rawValue <= (activeTranslationPriorityRaw ?? -1) {
+                return
+            }
         }
         if !force, lastTranslatedEngineMode == mode, translationTask == nil {
             mountTranslationOverlayContainerIfNeeded()
@@ -937,6 +960,7 @@ extension ReaderWebtoonPageNode {
         translationTask?.cancel()
         translationTask = nil
         activeTranslationEngineMode = mode
+        activeTranslationPriorityRaw = priority.rawValue
 
         let pageIdentifier = pageTranslationIdentifier
         let context = PageTranslationContext(
@@ -966,13 +990,19 @@ extension ReaderWebtoonPageNode {
         currentComicTranslationState = state
         switch state {
             case .idle:
+                translationTask = nil
+                activeTranslationEngineMode = nil
+                activeTranslationPriorityRaw = nil
                 translationOverlayController.setTranslating(false)
+                onComicTranslationStateChange?(state)
             case .translating:
                 mountTranslationOverlayContainerIfNeeded()
                 translationOverlayController.setTranslating(true)
+                onComicTranslationStateChange?(state)
             case let .translated(result):
                 translationTask = nil
                 activeTranslationEngineMode = nil
+                activeTranslationPriorityRaw = nil
                 translationOverlayController.setTranslating(false)
                 guard image != nil else { return }
                 mountTranslationOverlayContainerIfNeeded()
@@ -988,6 +1018,7 @@ extension ReaderWebtoonPageNode {
             case .needsLanguagePack, .failed:
                 translationTask = nil
                 activeTranslationEngineMode = nil
+                activeTranslationPriorityRaw = nil
                 translationOverlayController.setTranslating(false)
                 onComicTranslationStateChange?(state)
         }

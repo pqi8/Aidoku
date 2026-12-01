@@ -14,11 +14,21 @@ import UIKit
 @MainActor
 final class ReaderTranslationCoordinator {
     private enum BannerKind: Equatable {
+        case translating
         case needsLanguagePack(ComicSourceLanguage)
         case error(String)
     }
 
-    private final class BannerControl: UIControl {}
+    private final class BannerControl: UIControl {
+        weak var capsuleBlurView: UIVisualEffectView?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if let capsuleBlurView {
+                capsuleBlurView.layer.cornerRadius = bounds.height * 0.5
+            }
+        }
+    }
 
     private weak var owner: ReaderViewController?
     private var sessionEnabledOverride: Bool?
@@ -91,6 +101,8 @@ final class ReaderTranslationCoordinator {
 
         if !active {
             dismissBanner()
+        } else if !AppSettings.translation.showStatusIndicator.get(), currentBannerKind == .translating {
+            dismissBanner()
         }
 
         guard let reader = owner?.reader as? ReaderTranslationReader else { return }
@@ -136,6 +148,8 @@ final class ReaderTranslationCoordinator {
         updateBarButtonAppearance()
 
         if !active {
+            dismissBanner()
+        } else if !AppSettings.translation.showStatusIndicator.get(), currentBannerKind == .translating {
             dismissBanner()
         }
 
@@ -244,18 +258,31 @@ final class ReaderTranslationCoordinator {
 
     private func handlePageTranslationState(_ state: PageTranslationState) {
         switch state {
+            case .translating:
+                guard isActiveForCurrentChapter else { return }
+                guard AppSettings.translation.showStatusIndicator.get() else {
+                    if currentBannerKind == .translating {
+                        dismissBanner()
+                    }
+                    return
+                }
+                guard currentBannerKind == nil || currentBannerKind == .translating else { return }
+                showBanner(kind: .translating)
             case let .needsLanguagePack(language):
                 guard isActiveForCurrentChapter else { return }
                 showBanner(kind: .needsLanguagePack(language))
             case let .failed(message):
                 guard isActiveForCurrentChapter else { return }
                 showBanner(kind: .error(message))
-            case .translated:
-                if case .needsLanguagePack = currentBannerKind {
-                    dismissBanner()
+            case .translated, .idle:
+                if let currentBannerKind {
+                    switch currentBannerKind {
+                        case .translating, .needsLanguagePack:
+                            dismissBanner()
+                        case .error:
+                            break
+                    }
                 }
-            case .idle, .translating:
-                break
         }
     }
 
@@ -316,6 +343,7 @@ final class ReaderTranslationCoordinator {
         banner.layer.shadowOffset = CGSize(width: 0, height: 4)
 
         let cornerRadius: CGFloat = switch kind {
+            case .translating: 15
             case .needsLanguagePack: 16
             case .error: 18
         }
@@ -351,6 +379,31 @@ final class ReaderTranslationCoordinator {
         ])
 
         switch kind {
+            case .translating:
+                banner.isUserInteractionEnabled = false
+                banner.capsuleBlurView = blurView
+                stackView.isUserInteractionEnabled = false
+                stackView.layoutMargins = UIEdgeInsets(top: 5, left: 10, bottom: 5, right: 12)
+                stackView.spacing = 4
+
+                let spinner = UIActivityIndicatorView(style: .medium)
+                spinner.color = .label
+                spinner.transform = CGAffineTransform(scaleX: 0.75, y: 0.75)
+                spinner.isUserInteractionEnabled = false
+                spinner.setContentHuggingPriority(.required, for: .horizontal)
+                spinner.setContentCompressionResistancePriority(.required, for: .horizontal)
+                spinner.startAnimating()
+
+                let messageLabel = UILabel()
+                messageLabel.text = "\(NSLocalizedString("TRANSLATION_TRANSLATING"))…"
+                messageLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+                messageLabel.textColor = .label
+                messageLabel.isUserInteractionEnabled = false
+                messageLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+                stackView.addArrangedSubview(spinner)
+                stackView.addArrangedSubview(messageLabel)
+
             case let .needsLanguagePack(language):
                 stackView.layoutMargins = UIEdgeInsets(top: 10, left: 14, bottom: 10, right: 10)
 

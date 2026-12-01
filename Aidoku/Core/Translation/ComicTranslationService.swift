@@ -71,7 +71,7 @@ actor ComicTranslationService {
         try Task.checkCancellation()
 
         guard !extracted.bubbles.isEmpty, let detectedLanguage = extracted.detectedLanguage else {
-            let emptyResult = PageTranslationResult(
+            return PageTranslationResult(
                 cacheKey: primaryKey,
                 engineId: primary.id,
                 sourceLanguage: extracted.detectedLanguage?.rawValue ?? "none",
@@ -79,17 +79,82 @@ actor ComicTranslationService {
                 bubbles: [],
                 createdAt: Date()
             )
-            await cache.store(emptyResult)
-            return emptyResult
         }
 
-        let (usedEngineId, translatedBubbles) = try await translateBubbles(
-            extracted.bubbles,
-            sourceLanguage: detectedLanguage,
-            context: context,
-            primary: primary,
-            fallback: fallback
-        )
+        let groupedByLanguage = Dictionary(grouping: extracted.bubbles, by: \.sourceLanguage)
+        let usedEngineId: String
+        let translatedBubbles: [TranslatedBubble]
+
+        if groupedByLanguage.count == 1, let (singleLanguage, groupBubbles) = groupedByLanguage.first {
+            (usedEngineId, translatedBubbles) = try await translateBubbles(
+                groupBubbles,
+                sourceLanguage: singleLanguage,
+                context: context,
+                primary: primary,
+                fallback: fallback
+            )
+        } else {
+            var orderedLanguages: [ComicSourceLanguage] = []
+            if groupedByLanguage[.spanish] != nil {
+                orderedLanguages.append(.spanish)
+            }
+            if groupedByLanguage[detectedLanguage] != nil, !orderedLanguages.contains(detectedLanguage) {
+                orderedLanguages.append(detectedLanguage)
+            }
+            for bubble in extracted.bubbles where !orderedLanguages.contains(bubble.sourceLanguage) {
+                orderedLanguages.append(bubble.sourceLanguage)
+            }
+
+            var translatedById: [Int: TranslatedBubble] = [:]
+            translatedById.reserveCapacity(extracted.bubbles.count)
+            var resolvedEngineId: String?
+
+            for (groupIndex, language) in orderedLanguages.enumerated() {
+                guard let groupBubbles = groupedByLanguage[language] else { continue }
+                do {
+                    let (groupEngineId, groupTranslated) = try await translateBubbles(
+                        groupBubbles,
+                        sourceLanguage: language,
+                        context: context,
+                        primary: primary,
+                        fallback: fallback
+                    )
+                    if resolvedEngineId == nil {
+                        resolvedEngineId = groupEngineId
+                    }
+                    for item in groupTranslated {
+                        translatedById[item.id] = item
+                    }
+                } catch {
+                    if error is CancellationError || Task.isCancelled {
+                        throw error
+                    }
+                    if case ComicTranslationError.cancelled = error {
+                        throw error
+                    }
+                    guard groupIndex > 0, resolvedEngineId != nil else {
+                        throw error
+                    }
+                    LogManager.logger.warn(
+                        "Skipping secondary language group \(language.rawValue): \(error.localizedDescription)"
+                    )
+                    for bubble in groupBubbles {
+                        translatedById[bubble.id] = TranslatedBubble(
+                            id: bubble.id,
+                            originalText: bubble.text,
+                            translatedText: bubble.text,
+                            normalizedRect: bubble.normalizedRect,
+                            backgroundColor: bubble.backgroundColor,
+                            textColor: bubble.textColor,
+                            isArtworkBackdrop: bubble.isArtworkBackdrop
+                        )
+                    }
+                }
+            }
+
+            usedEngineId = resolvedEngineId ?? primary.id
+            translatedBubbles = extracted.bubbles.compactMap { translatedById[$0.id] }
+        }
         try Task.checkCancellation()
 
         let result = PageTranslationResult(
