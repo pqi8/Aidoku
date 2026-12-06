@@ -1412,10 +1412,27 @@ private func makeTranslationTextPageImage(
         #expect(singlePrompt.contains("English"))
     }
 
+    @Test("Configures Qwen3.5 4B Aidoku v3 as default local model with exact metadata and ChatML formatting")
+    func qwen35AidokuV3LocalModelIntegration() {
+        let qwen35 = LocalLLMModel.qwen35_4B_Aidoku_v3_Q4
+        #expect(LocalLLMModel.allCases.first == qwen35)
+        #expect(TranslationSettings().localModel.defaultValue == qwen35)
+        #expect(qwen35.chatFormat == .qwen3)
+        #expect(qwen35.filename == "Qwen3.5-4B-Aidoku-v3-Q4_K_M.gguf")
+        #expect(qwen35.approximateBytes == 2_741_241_664)
+        #expect(qwen35.engineId == "local-gguf-qwen35-4b-aidoku-v3-q4")
+        #expect(
+            LocalLLMModel.resolvedDownloadURL(
+                for: qwen35,
+                serverBaseURL: " 192.168.50.77:11436/ "
+            ).absoluteString == "http://192.168.50.77:11436/Qwen3.5-4B-Aidoku-v3-Q4_K_M.gguf"
+        )
+    }
+
     @Test("Configures Qwen3 4B Aidoku v2 local model metadata, LAN URL resolution, and ChatML formatting")
     func qwen3AidokuV2LocalModelIntegration() {
         let qwen = LocalLLMModel.qwen3_4B_Aidoku_v2_Q4
-        #expect(LocalLLMModel.allCases.first == qwen)
+        #expect(LocalLLMModel.allCases.contains(qwen))
         #expect(qwen.chatFormat == .qwen3)
         #expect(qwen.filename == "Qwen3-4B-Aidoku-v2-Q4_K_M.gguf")
         #expect(qwen.engineId == "local-gguf-qwen3-4b-aidoku-v2-q4")

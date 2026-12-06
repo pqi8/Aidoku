@@ -60,7 +60,7 @@ def build_local_prompts(
     src_lang: str = "ko",
 ) -> tuple[str, str]:
     """Build (system_prompt, user_prompt) matching LlamaCPPTranslationEngine.swift."""
-    assert arch in ("exaone4", "hymt2", "qwen3_local")
+    assert arch in ("exaone4", "hymt2", "qwen3_local", "qwen3_2507_local", "qwen35_local")
     lang_name = _resolve_lang_name(src_lang)
     is_hymt2 = arch == "hymt2"
     n = len(src_bubbles)
@@ -100,7 +100,7 @@ def build_local_prompts(
             "Output only the English translation."
         )
     )
-    eff_prev = prev_lines if (prev_lines and letter_count(src_line) > 8) else []
+    eff_prev = prev_lines if prev_lines else []
     sanitized = sanitize_line(src_line)
 
     if is_hymt2:
@@ -166,7 +166,7 @@ def build_remote_prompts(
         "Translate into natural, concise English speech bubble dialogue. "
         f"Output ONLY the English translation with no numbering, {lang_name} text, or explanations."
     )
-    eff_prev = prev_lines if (prev_lines and letter_count(src_line) > 8) else []
+    eff_prev = prev_lines if prev_lines else []
     sanitized = sanitize_line(src_line)
     sections = []
     if eff_prev:
@@ -206,7 +206,7 @@ def render_chat_pair(
         raise ValueError("Either src_bubbles or ko_bubbles must be provided")
     prev = prev_lines or []
 
-    if arch in ("exaone4", "hymt2", "qwen3_local"):
+    if arch in ("exaone4", "hymt2", "qwen3_local", "qwen3_2507_local", "qwen35_local"):
         sys_p, usr_p = build_local_prompts(bubbles, prev, arch, src_lang=src_lang)
     elif arch == "qwen3":
         sys_p, usr_p = build_remote_prompts(bubbles, prev, src_lang=src_lang)
@@ -238,12 +238,19 @@ def render_chat_pair(
         completion = f"{ans}{HY_EOS}" if en_targets is not None else ""
         return prompt, completion
 
-    # qwen3 / qwen3_local non-thinking ChatML
-    prompt = (
-        f"<|im_start|>system\n{sys_p}<|im_end|>\n"
-        f"<|im_start|>user\n{usr_p}<|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-    )
+    # qwen3 / qwen3_local / qwen35_local (think=False tags) vs qwen3_2507_local (pure ChatML)
+    if arch == "qwen3_2507_local":
+        prompt = (
+            f"<|im_start|>system\n{sys_p}<|im_end|>\n"
+            f"<|im_start|>user\n{usr_p}<|im_end|>\n"
+            "<|im_start|>assistant\n"
+        )
+    else:
+        prompt = (
+            f"<|im_start|>system\n{sys_p}<|im_end|>\n"
+            f"<|im_start|>user\n{usr_p}<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        )
     completion = f"{ans}<|im_end|>\n" if en_targets is not None else ""
     return prompt, completion
 
