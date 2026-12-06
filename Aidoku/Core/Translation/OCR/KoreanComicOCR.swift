@@ -59,8 +59,10 @@ enum KoreanComicOCR {
             let results = try await recognizeText(in: tileImage, chapterLanguageHint: chapterLanguageHint)
             for observation in results {
                 guard let candidate = observation.topCandidates(1).first else { continue }
-                let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { continue }
+                let rawText = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !rawText.isEmpty, !ComicLanguageDetector.isPirateWatermark(rawText) else { continue }
+                let text = ComicLanguageDetector.stripInlineWatermarks(rawText)
+                guard !text.isEmpty, !ComicLanguageDetector.isPirateWatermark(text) else { continue }
                 if
                     candidate.confidence < 0.25
                     && text.count <= 2
@@ -102,9 +104,17 @@ enum KoreanComicOCR {
             image: cgImage
         )
 
+        let sampledColors = clustered.map {
+            BubbleColorSampler.sampleColors(in: cgImage, normalizedRect: $0.rect)
+        }
+        let artworkBackdropIndices = Set(
+            sampledColors.enumerated().compactMap { $0.element.isArtworkBackdrop ? $0.offset : nil }
+        )
+
         let detection = ComicLanguageDetector.detectBubbleLanguages(
             bubbles: clustered.map(\.text),
-            chapterLanguageHint: chapterLanguageHint
+            chapterLanguageHint: chapterLanguageHint,
+            artworkBackdropIndices: artworkBackdropIndices
         )
         guard !detection.perBubble.isEmpty, let dominant = detection.dominant else {
             return ExtractedPage(detectedLanguage: nil, bubbles: [])
@@ -119,7 +129,7 @@ enum KoreanComicOCR {
             )
             guard !normalizedText.isEmpty else { continue }
 
-            let colors = BubbleColorSampler.sampleColors(in: cgImage, normalizedRect: bubble.rect)
+            let colors = sampledColors[index]
             ocrBubbles.append(
                 OCRTextBubble(
                     id: ocrBubbles.count,

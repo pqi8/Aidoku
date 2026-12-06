@@ -137,7 +137,7 @@ enum BubbleColorSampler {
         }
 
         let uniformityRatio = Double(uniformCount) / Double(borderPixels.count)
-        if uniformityRatio < 0.55 {
+        if uniformityRatio < 0.68 {
             let denominator = Double(borderPixels.count * 255)
             let avgLuminance = 0.299 * (Double(totalR) / denominator)
                 + 0.587 * (Double(totalG) / denominator)

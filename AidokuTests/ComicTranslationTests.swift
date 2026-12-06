@@ -755,8 +755,8 @@ import UIKit
         #expect(afterClearStats.totalBytes == 0)
     }
 
-    @Test("makeCacheKey defaults to v5 auto-detected source language")
-    func cacheKeyDefaultsToAutoV5() {
+    @Test("makeCacheKey defaults to v6 auto-detected source language")
+    func cacheKeyDefaultsToAutoV6() {
         let defaultKey = ComicTranslationCache.makeCacheKey(
             pageIdentifier: "series/ch1/p1",
             engineId: "mock-engine"
@@ -772,12 +772,12 @@ import UIKit
             engineId: "mock-engine",
             sourceLanguage: "ko"
         )
-        let expectedV5Digest = SHA256.hash(data: Data("v5|auto|en|mock-engine|series/ch1/p1".utf8))
+        let expectedV6Digest = SHA256.hash(data: Data("v6|auto|en|mock-engine|series/ch1/p1".utf8))
             .map { String(format: "%02x", $0) }
             .joined()
 
         #expect(defaultKey == explicitAutoKey)
-        #expect(defaultKey == expectedV5Digest)
+        #expect(defaultKey == expectedV6Digest)
         #expect(defaultKey != explicitKoreanKey)
     }
 }
@@ -1108,6 +1108,66 @@ private func makeTranslationTextPageImage(
         #expect(
             ComicLanguageDetector.normalizeForTranslation("안녕하세요", language: .korean) == "안녕하세요"
         )
+
+        #expect(
+            ComicLanguageDetector.normalizeForTranslation("Sl...", language: .spanish) == "Sí..."
+        )
+        #expect(
+            ComicLanguageDetector.normalizeForTranslation("Eque tal?", language: .spanish) == "¿Qué tal?"
+        )
+        #expect(
+            ComicLanguageDetector.normalizeForTranslation("Ino puede ser!", language: .spanish) == "¡No puede ser!"
+        )
+        #expect(
+            ComicLanguageDetector.normalizeForTranslation("Incluso así", language: .spanish) == "Incluso así"
+        )
+        #expect(
+            ComicLanguageDetector.normalizeForTranslation("Increíble", language: .spanish) == "Increíble"
+        )
+    }
+
+    @Test("Strips inline pirate watermarks, drops pure watermarks, and filters English artwork-backdrop signs")
+    func watermarkStrippingAndArtworkBackdropFiltering() {
+        #expect(ComicLanguageDetector.isPirateWatermark("NOO. (뉴엑스톤)"))
+        #expect(ComicLanguageDetector.isPirateWatermark("NEWXTOON4.COM"))
+        #expect(ComicLanguageDetector.isPirateWatermark("Toon"))
+        #expect(ComicLanguageDetector.isPirateWatermark("ITOON 뉴엑스"))
+        #expect(!ComicLanguageDetector.isPirateWatermark("Cartoon network"))
+        #expect(!ComicLanguageDetector.isPirateWatermark("¡No puede ser!"))
+
+        let merged = "QUÉ LINDO ES ESTE TOAN 뉴욕스토 TIPO DE RUTINA..."
+        #expect(!ComicLanguageDetector.isPirateWatermark(merged))
+        #expect(
+            ComicLanguageDetector.stripInlineWatermarks(merged)
+                == "QUÉ LINDO ES ESTE TIPO DE RUTINA..."
+        )
+
+        let pageBubbles = [
+            "Bueno, a mí no me importa.",
+            "Pensaste bien.",
+            "A toosoom place",
+            "COFFEE #ESPRESSO snow looses PREMIUM COFFEE DESSERT",
+            "Waxinu — salon —",
+            "Future",
+            "Future®",
+            "00 o",
+            "¡Lealtad! ¡Bienvenidos al centro de entrenamiento del ejército!"
+        ]
+        let artworkIndices: Set<Int> = [2, 3, 4, 5, 6, 7, 8]
+        let detection = ComicLanguageDetector.detectBubbleLanguages(
+            bubbles: pageBubbles,
+            artworkBackdropIndices: artworkIndices
+        )
+        #expect(detection.dominant == .spanish)
+        #expect(detection.perBubble[0] == .spanish)
+        #expect(detection.perBubble[1] == .spanish)
+        #expect(detection.perBubble[2] == nil)
+        #expect(detection.perBubble[3] == nil)
+        #expect(detection.perBubble[4] == nil)
+        #expect(detection.perBubble[5] == nil)
+        #expect(detection.perBubble[6] == nil)
+        #expect(detection.perBubble[7] == nil)
+        #expect(detection.perBubble[8] == .spanish)
     }
 
     @Test("Keeps separate speech bubbles divided by dark border apart while merging inside single bubble")
@@ -1275,6 +1335,46 @@ private func makeTranslationTextPageImage(
                 targetLanguage: englishTarget
             )
         )
+        #expect(
+            LlamaCPPTranslationEngine.isUntranslatedOutput(
+                "¿Por qué?",
+                originalText: "¿Por qué?",
+                sourceLanguage: .spanish,
+                targetLanguage: englishTarget
+            )
+        )
+        #expect(
+            LlamaCPPTranslationEngine.isUntranslatedOutput(
+                "No me importa nada",
+                originalText: "No me importa nada",
+                sourceLanguage: .spanish,
+                targetLanguage: englishTarget
+            )
+        )
+        #expect(
+            !LlamaCPPTranslationEngine.isUntranslatedOutput(
+                "I don't care.",
+                originalText: "No me importa nada",
+                sourceLanguage: .spanish,
+                targetLanguage: englishTarget
+            )
+        )
+        #expect(
+            !LlamaCPPTranslationEngine.isUntranslatedOutput(
+                "Lee Minho",
+                originalText: "Lee minho...",
+                sourceLanguage: .spanish,
+                targetLanguage: englishTarget
+            )
+        )
+        #expect(
+            !LlamaCPPTranslationEngine.isUntranslatedOutput(
+                "café",
+                originalText: "café",
+                sourceLanguage: .spanish,
+                targetLanguage: englishTarget
+            )
+        )
 
         let bubble1 = OCRTextBubble(
             id: 0,
@@ -1424,6 +1524,38 @@ private func makeTranslationTextPageImage(
         )
         #expect(koSinglePrompt.contains("Translate this Korean line into natural English."))
         #expect(koSinglePrompt.contains("Previous translated lines for reference only"))
+
+        let shortKoSinglePrompt = LlamaCPPTranslationEngine.buildSinglePrompt(
+            bubble: OCRTextBubble(
+                id: 0,
+                text: "괜찮아?",
+                normalizedRect: NormalizedRect(x: 0.1, y: 0.1, width: 0.2, height: 0.1),
+                backgroundColor: .white,
+                textColor: .black,
+                isArtworkBackdrop: false
+            ),
+            previousLines: ["Did that hurt?"],
+            sourceLanguage: .korean,
+            targetLanguage: englishTarget,
+            chatFormat: qwen.chatFormat
+        )
+        #expect(shortKoSinglePrompt.contains("Previous translated lines for reference only"))
+
+        let shortEsSinglePrompt = LlamaCPPTranslationEngine.buildSinglePrompt(
+            bubble: OCRTextBubble(
+                id: 0,
+                text: "¿Por qué?",
+                normalizedRect: NormalizedRect(x: 0.1, y: 0.1, width: 0.2, height: 0.1),
+                backgroundColor: .white,
+                textColor: .black,
+                isArtworkBackdrop: false
+            ),
+            previousLines: ["We need to leave now."],
+            sourceLanguage: .spanish,
+            targetLanguage: englishTarget,
+            chatFormat: qwen.chatFormat
+        )
+        #expect(shortEsSinglePrompt.contains("Previous translated lines for reference only"))
     }
 
     @Test("ComicTranslationService propagates cross-page context, normalizes ALL-CAPS Spanish, and routes .localLLM")

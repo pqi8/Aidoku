@@ -79,12 +79,13 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
                 previousLines: rollingContext
             )
             results.append(contentsOf: chunkTranslations)
-            let validContextLines = chunkTranslations.filter {
-                !Self.containsUntranslatedSourceScript(
-                    $0,
+            let validContextLines = zip(chunk, chunkTranslations).compactMap { bubble, translated in
+                Self.isUntranslatedOutput(
+                    translated,
+                    originalText: bubble.text,
                     sourceLanguage: resolvedSource,
                     targetLanguage: targetLanguage
-                )
+                ) ? nil : translated
             }
             rollingContext = Array((rollingContext + validContextLines).suffix(Self.maxContextLines))
         }
@@ -146,6 +147,47 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
             case .spanish:
                 return false
         }
+    }
+
+    static func isUntranslatedOutput(
+        _ output: String,
+        originalText: String,
+        sourceLanguage: ComicSourceLanguage,
+        targetLanguage: Locale.Language
+    ) -> Bool {
+        if containsUntranslatedSourceScript(
+            output,
+            sourceLanguage: sourceLanguage,
+            targetLanguage: targetLanguage
+        ) {
+            return true
+        }
+        guard
+            sourceLanguage == .spanish,
+            targetLanguage.minimalIdentifier.lowercased().hasPrefix("en")
+        else {
+            return false
+        }
+
+        if output.contains(where: { "¿¡ñÑ".contains($0) }) {
+            return true
+        }
+
+        let normalizedOutput = normalizedComparisonText(output)
+        let normalizedOriginal = normalizedComparisonText(originalText)
+        guard !normalizedOutput.isEmpty, normalizedOutput == normalizedOriginal else {
+            return false
+        }
+
+        let wordCount = normalizedOutput.split(whereSeparator: \.isWhitespace).count
+        let letterCount = normalizedOutput.unicodeScalars.reduce(0) { count, scalar in
+            count + (CharacterSet.letters.contains(scalar) ? 1 : 0)
+        }
+        guard wordCount >= 2, letterCount >= 10 else {
+            return false
+        }
+
+        return ComicLanguageDetector.detectSpanishInLatinBubbles([output], chapterLanguageHint: nil)
     }
 
     static func parseBatchResponse(_ raw: String, expectedCount: Int) -> [String]? {
@@ -257,9 +299,10 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
                 temperature: 0
             )
             if let parsed = Self.parseBatchResponse(response, expectedCount: chunk.count),
-               parsed.allSatisfy({
-                   !Self.containsUntranslatedSourceScript(
-                       $0,
+               zip(chunk, parsed).allSatisfy({ bubble, translated in
+                   !Self.isUntranslatedOutput(
+                       translated,
+                       originalText: bubble.text,
                        sourceLanguage: sourceLanguage,
                        targetLanguage: targetLanguage
                    )
@@ -376,8 +419,9 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
         )
         let cleaned = Self.cleanSingleTranslation(primaryResponse)
         if !cleaned.isEmpty,
-           !Self.containsUntranslatedSourceScript(
+           !Self.isUntranslatedOutput(
                cleaned,
+               originalText: bubble.text,
                sourceLanguage: sourceLanguage,
                targetLanguage: targetLanguage
            )
@@ -385,20 +429,26 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
             return cleaned
         }
 
-        let targetName = Self.targetLanguageDisplayName(for: targetLanguage)
-        let retryPrompt = "Translate from \(sourceLanguage.displayName) to \(targetName):\n"
-            + Self.sanitizeLine(bubble.text)
+        let retryPrompt = Self.buildSinglePrompt(
+            bubble: bubble,
+            previousLines: [],
+            sourceLanguage: sourceLanguage,
+            targetLanguage: targetLanguage,
+            chatFormat: model.chatFormat,
+            includeContext: false
+        )
         let retryResponse = try await LlamaCPPRuntime.shared.generate(
             model: model,
-            systemPrompt: "",
+            systemPrompt: singleInstructions,
             userPrompt: retryPrompt,
             maxTokens: 256,
             temperature: 0
         )
         let retryCleaned = Self.cleanSingleTranslation(retryResponse)
         guard !retryCleaned.isEmpty,
-              !Self.containsUntranslatedSourceScript(
+              !Self.isUntranslatedOutput(
                   retryCleaned,
+                  originalText: bubble.text,
                   sourceLanguage: sourceLanguage,
                   targetLanguage: targetLanguage
               )
@@ -451,12 +501,7 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
         includeContext: Bool = true
     ) -> String {
         let targetName = targetLanguageDisplayName(for: targetLanguage)
-        let letterCount = bubble.text.unicodeScalars.reduce(0) { count, scalar in
-            count + (CharacterSet.letters.contains(scalar) ? 1 : 0)
-        }
-        let effectiveContext = (includeContext && !previousLines.isEmpty && letterCount > 8)
-            ? previousLines
-            : []
+        let effectiveContext = (includeContext && !previousLines.isEmpty) ? previousLines : []
         let sanitizedText = sanitizeLine(bubble.text)
 
         if chatFormat == .hyMT2 {
@@ -513,6 +558,17 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
             }
         }
         return text
+    }
+
+    private static func normalizedComparisonText(_ text: String) -> String {
+        let filtered = text.lowercased().unicodeScalars.filter { scalar in
+            CharacterSet.letters.contains(scalar)
+                || CharacterSet.decimalDigits.contains(scalar)
+                || CharacterSet.whitespaces.contains(scalar)
+        }
+        return String(String.UnicodeScalarView(filtered))
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
     }
 
     private static func sanitizeLine(_ text: String) -> String {

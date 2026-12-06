@@ -43,6 +43,28 @@ enum ComicLanguageDetector {
         pattern: #"^[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|net|org|io|tv|kr|jp|es)([/?#].*)?$"#,
         options: [.caseInsensitive]
     )
+    private static let pirateWatermarkRegex = try? NSRegularExpression(
+        pattern: #"(?:뉴엑스툰|뉴엑스톤|뉴엑스분|뉴엑스|엑스톤|뉴욕스토|뉴토끼|마나토끼|블랙툰|툰코|호두코믹스|구글\s*검색|가장\s*빠른\s*웹툰|무료\s*웹툰|웹툰\s*미리보기|야툰|늑대닷컴|newxtoon\d*|newtoki\d*|manatoki\d*|blacktoon\d*|toonkor\d*|toontop|toonily|manhwa18|manhwaweb|templescan\w*|yugenmangas|olympusscan\w*|lectormanga|falco\s*scan|lust\s+uchuujin)"#,
+        options: [.caseInsensitive]
+    )
+    private static let standaloneWatermarkLogoRegex = try? NSRegularExpression(
+        pattern: #"^\W*(?:(?:i?toon|toan|noo\.?|noc)|(?:i?toon|toan|noo\.?|noc)\s*[(\[]?\s*(?:뉴엑스[툰톤분]?|뉴욕스토|뉴토끼|블랙툰)[)\]]?)\W*$"#,
+        options: [.caseInsensitive]
+    )
+    private static let inlineWatermarkRegex = try? NSRegularExpression(
+        pattern: #"(?:(?:i?toon|toan|noo\.?|noc)\s*)?[(\[]?(?:뉴엑스[툰톤분]?|뉴엑스|엑스톤|뉴욕스토|뉴토끼|마나토끼|블랙툰|툰코|호두코믹스|newxtoon\d*(?:\.[a-z]+)?|newtoki\d*(?:\.[a-z]+)?|manatoki\d*(?:\.[a-z]+)?|blacktoon\d*(?:\.[a-z]+)?)[)\]]?"#,
+        options: [.caseInsensitive]
+    )
+    private static let ocrSlRegex = try? NSRegularExpression(
+        pattern: #"(?<![A-Za-zÀ-ÿ])S[lL](?=[.,!?…~\s]|$)"#
+    )
+    private static let ocrLeadingEqueRegex = try? NSRegularExpression(
+        pattern: #"^\s*e(qu[eé])\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let ocrSpanishInvertedExclamationRegex = try? NSRegularExpression(
+        pattern: #"(?:^|([.!?…]\s+))[Ii](no|s[ií]|qu[eé]|espera|mierda|vaya|vamos|claro|maldita|basta|c[aá]llate|cuidado|dios|carajo|joder|qu[eé]date|d[eé]jame|su[eé]ltame|para|oye|mira|te|lo|la|me|se|ya|ni|por|pero|as[ií])\b"#
+    )
     private static let openingPunctuationSpaceRegex = try? NSRegularExpression(pattern: #"([¿¡]) +"#)
     private static let separatedEllipsisRegex = try? NSRegularExpression(pattern: #"\. \. \."#)
     private static let trailingPunctuationSpaceRegex = try? NSRegularExpression(pattern: #" +([?!,.;:])"#)
@@ -73,9 +95,65 @@ enum ComicLanguageDetector {
         text.contains { spanishDiacritics.contains($0) }
     }
 
-    /// Returns `true` for blank strings, pure punctuation/digits, URLs/domains, and single `@handle` tokens.
+    /// Strips known pirate watermarks merged inline with dialogue while collapsing extra spaces.
+    static func stripInlineWatermarks(_ text: String) -> String {
+        let cleaned = replacingMatches(of: inlineWatermarkRegex, in: text, with: " ")
+        return cleaned.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// Returns `true` when `text` is a standalone pirate watermark logo or pure watermark banner.
+    static func isPirateWatermark(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        if matchesRegex(standaloneWatermarkLogoRegex, in: trimmed) {
+            return true
+        }
+
+        let stripped = stripInlineWatermarks(trimmed)
+        if hasOnlyNonTranslatableNoise(stripped) {
+            return true
+        }
+
+        if matchesRegex(pirateWatermarkRegex, in: trimmed) {
+            let withoutWatermarks = replacingMatches(of: pirateWatermarkRegex, in: stripped, with: " ")
+            let remainingLetters = withoutWatermarks.unicodeScalars.reduce(0) { count, scalar in
+                count + (CharacterSet.letters.contains(scalar) ? 1 : 0)
+            }
+            if remainingLetters < 4 {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Returns `true` when an artwork-backdrop bubble on a Spanish page looks like non-dialogue English/sign/shirt noise.
+    static func shouldSkipArtworkBackdropBubble(_ text: String, language: ComicSourceLanguage) -> Bool {
+        guard language == .spanish else { return false }
+        if containsSpanishDiacritics(text) {
+            return false
+        }
+
+        let alphabeticWords = text.split(whereSeparator: \.isWhitespace).filter { token in
+            token.unicodeScalars.contains(where: CharacterSet.letters.contains)
+        }
+        if alphabeticWords.count <= 1 {
+            return true
+        }
+
+        let scores = bestSpanishEnglishScores(for: text, hasSpanishHint: false)
+        return scores.es < 0.75 || scores.en >= scores.es
+    }
+
+    /// Returns `true` for blank strings, pure punctuation/digits, URLs/domains, `@handle` tokens, and pirate watermarks.
     static func isNoiseOrNonTranslatable(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return hasOnlyNonTranslatableNoise(trimmed) || isPirateWatermark(trimmed)
+    }
+
+    private static func hasOnlyNonTranslatableNoise(_ trimmed: String) -> Bool {
+        let trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
         guard trimmed.unicodeScalars.contains(where: CharacterSet.letters.contains) else { return true }
 
@@ -141,11 +219,18 @@ enum ComicLanguageDetector {
     /// Detects the dominant translatable language and per-bubble source languages across OCR bubbles on a page.
     static func detectBubbleLanguages(
         bubbles: [String],
-        chapterLanguageHint: String? = nil
+        chapterLanguageHint: String? = nil,
+        artworkBackdropIndices: Set<Int> = []
     ) -> BubbleLanguageDetection {
         let analyzed = bubbles.enumerated().compactMap { index, text -> AnalyzedBubble? in
             guard !isNoiseOrNonTranslatable(text) else { return nil }
-            return analyzeBubble(index: index, text: text)
+            let entry = analyzeBubble(index: index, text: text)
+            if artworkBackdropIndices.contains(index),
+               entry.category == .latin,
+               shouldSkipArtworkBackdropBubble(entry.text, language: .spanish) {
+                return nil
+            }
+            return entry
         }
         guard !analyzed.isEmpty else {
             return BubbleLanguageDetection(dominant: nil, perBubble: [:])
@@ -264,10 +349,11 @@ enum ComicLanguageDetector {
         return result
     }
 
-    /// Normalizes all-caps Spanish comic text to sentence case for translation while leaving mixed-case and other languages unchanged.
+    /// Normalizes all-caps Spanish comic text to sentence case and repairs common OCR slips for translation while leaving other languages unchanged.
     static func normalizeForTranslation(_ text: String, language: ComicSourceLanguage) -> String {
         guard language == .spanish else { return text }
 
+        var output = text
         var latinLetterCount = 0
         var uppercaseLatinCount = 0
         for scalar in text.unicodeScalars where isLatinLetterScalar(scalar) {
@@ -277,32 +363,85 @@ enum ComicLanguageDetector {
             }
         }
 
-        guard latinLetterCount >= 4, uppercaseLatinCount * 5 >= latinLetterCount * 4 else {
-            return text
+        if latinLetterCount >= 4, uppercaseLatinCount * 5 >= latinLetterCount * 4 {
+            let spanishLocale = Locale(identifier: "es")
+            let lowered = text.lowercased(with: spanishLocale)
+            var result = ""
+            result.reserveCapacity(lowered.count)
+
+            var shouldCapitalizeNext = true
+            for character in lowered {
+                if sentenceStartPunctuation.contains(character) {
+                    shouldCapitalizeNext = true
+                    result.append(character)
+                } else if shouldCapitalizeNext && isLetterCharacter(character) {
+                    result.append(contentsOf: String(character).uppercased(with: spanishLocale))
+                    shouldCapitalizeNext = false
+                } else {
+                    if shouldCapitalizeNext && !isSkippableBeforeSentenceCapital(character) {
+                        shouldCapitalizeNext = false
+                    }
+                    result.append(character)
+                }
+            }
+            output = result
         }
 
-        let spanishLocale = Locale(identifier: "es")
-        let lowered = text.lowercased(with: spanishLocale)
-        var result = ""
-        result.reserveCapacity(lowered.count)
+        return repairSpanishOCRArtifacts(output)
+    }
 
-        var shouldCapitalizeNext = true
-        for character in lowered {
-            if sentenceStartPunctuation.contains(character) {
-                shouldCapitalizeNext = true
-                result.append(character)
-            } else if shouldCapitalizeNext && isLetterCharacter(character) {
-                result.append(contentsOf: String(character).uppercased(with: spanishLocale))
-                shouldCapitalizeNext = false
-            } else {
-                if shouldCapitalizeNext && !isSkippableBeforeSentenceCapital(character) {
-                    shouldCapitalizeNext = false
-                }
-                result.append(character)
+    private static func repairSpanishOCRArtifacts(_ text: String) -> String {
+        var repaired = replacingMatches(of: ocrSlRegex, in: text, with: "Sí")
+
+        if repaired.contains("?"), let ocrLeadingEqueRegex {
+            let range = NSRange(repaired.startIndex..<repaired.endIndex, in: repaired)
+            if ocrLeadingEqueRegex.firstMatch(in: repaired, range: range) != nil {
+                repaired = ocrLeadingEqueRegex.stringByReplacingMatches(
+                    in: repaired,
+                    range: range,
+                    withTemplate: "¿Qué"
+                )
             }
         }
 
-        return result
+        if let ocrSpanishInvertedExclamationRegex {
+            let nsString = repaired as NSString
+            let matches = ocrSpanishInvertedExclamationRegex.matches(
+                in: repaired,
+                range: NSRange(location: 0, length: nsString.length)
+            )
+            if !matches.isEmpty {
+                let mutable = NSMutableString(string: repaired)
+                for match in matches.reversed() {
+                    let prefixRange = match.range(at: 1)
+                    let wordRange = match.range(at: 2)
+                    guard wordRange.location != NSNotFound else { continue }
+
+                    let prefix = prefixRange.location != NSNotFound
+                        ? nsString.substring(with: prefixRange)
+                        : ""
+                    let rawWord = nsString.substring(with: wordRange)
+                    let fixedWord: String
+                    if rawWord.lowercased() == "si" || rawWord.lowercased() == "sí" {
+                        fixedWord = "Sí"
+                    } else if let first = rawWord.first {
+                        fixedWord = String(first).uppercased(with: Locale(identifier: "es")) + rawWord.dropFirst()
+                    } else {
+                        fixedWord = rawWord
+                    }
+                    mutable.replaceCharacters(in: match.range, with: "\(prefix)¡\(fixedWord)")
+                }
+                repaired = String(mutable)
+            }
+        }
+
+        return repaired
+    }
+
+    private static func matchesRegex(_ regex: NSRegularExpression?, in text: String) -> Bool {
+        guard let regex else { return false }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.firstMatch(in: text, range: range) != nil
     }
 
     private static func dehyphenateLineBreaks(_ text: String) -> String {

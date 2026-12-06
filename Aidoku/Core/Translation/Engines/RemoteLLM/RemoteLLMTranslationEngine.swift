@@ -84,12 +84,13 @@ struct RemoteLLMTranslationEngine: ComicTranslationEngine {
             )
             results.append(contentsOf: chunkTranslations)
 
-            let validContextLines = chunkTranslations.filter {
-                !LlamaCPPTranslationEngine.containsUntranslatedSourceScript(
-                    $0,
+            let validContextLines = zip(chunk, chunkTranslations).compactMap { bubble, translated in
+                LlamaCPPTranslationEngine.isUntranslatedOutput(
+                    translated,
+                    originalText: bubble.text,
                     sourceLanguage: resolvedSource,
                     targetLanguage: targetLanguage
-                )
+                ) ? nil : translated
             }
             rollingContext = Array((rollingContext + validContextLines).suffix(Self.maxContextLines))
         }
@@ -155,12 +156,7 @@ struct RemoteLLMTranslationEngine: ComicTranslationEngine {
         includeContext: Bool = true
     ) -> String {
         let targetName = targetLanguageDisplayName(for: targetLanguage)
-        let letterCount = bubble.text.unicodeScalars.reduce(0) { count, scalar in
-            count + (CharacterSet.letters.contains(scalar) ? 1 : 0)
-        }
-        let effectiveContext = (includeContext && !previousLines.isEmpty && letterCount > 8)
-            ? previousLines
-            : []
+        let effectiveContext = (includeContext && !previousLines.isEmpty) ? previousLines : []
         let sanitizedText = sanitizeLine(bubble.text)
 
         var sections: [String] = []
@@ -211,9 +207,10 @@ struct RemoteLLMTranslationEngine: ComicTranslationEngine {
         )
         let stripped = Self.stripCodeFences(rawResponse)
         if let parsed = LlamaCPPTranslationEngine.parseBatchResponse(stripped, expectedCount: chunk.count),
-           parsed.allSatisfy({
-               !LlamaCPPTranslationEngine.containsUntranslatedSourceScript(
-                   $0,
+           zip(chunk, parsed).allSatisfy({ bubble, translated in
+               !LlamaCPPTranslationEngine.isUntranslatedOutput(
+                   translated,
+                   originalText: bubble.text,
                    sourceLanguage: sourceLanguage,
                    targetLanguage: targetLanguage
                )
@@ -319,8 +316,9 @@ struct RemoteLLMTranslationEngine: ComicTranslationEngine {
         )
         let cleaned = Self.cleanSingleTranslation(primaryResponse)
         if !cleaned.isEmpty,
-           !LlamaCPPTranslationEngine.containsUntranslatedSourceScript(
+           !LlamaCPPTranslationEngine.isUntranslatedOutput(
                cleaned,
+               originalText: bubble.text,
                sourceLanguage: sourceLanguage,
                targetLanguage: targetLanguage
            )
@@ -342,8 +340,9 @@ struct RemoteLLMTranslationEngine: ComicTranslationEngine {
         )
         let retryCleaned = Self.cleanSingleTranslation(retryResponse)
         guard !retryCleaned.isEmpty,
-              !LlamaCPPTranslationEngine.containsUntranslatedSourceScript(
+              !LlamaCPPTranslationEngine.isUntranslatedOutput(
                   retryCleaned,
+                  originalText: bubble.text,
                   sourceLanguage: sourceLanguage,
                   targetLanguage: targetLanguage
               )

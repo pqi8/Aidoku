@@ -64,7 +64,7 @@ actor ComicTranslationCache {
         sourceLanguage: String = "auto",
         targetLanguage: String = "en"
     ) -> String {
-        let payload = "v5|\(sourceLanguage)|\(targetLanguage)|\(engineId)|\(pageIdentifier)"
+        let payload = "v6|\(sourceLanguage)|\(targetLanguage)|\(engineId)|\(pageIdentifier)"
         let digest = SHA256.hash(data: Data(payload.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
