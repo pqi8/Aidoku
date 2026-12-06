@@ -416,6 +416,7 @@ private struct RemoteLLMServerSectionView: View {
 @available(iOS 18.0, *)
 private struct TranslationTelemetrySectionView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
 
     @State private var telemetryEnabled = AppSettings.translation.telemetryEnabled.get()
     @State private var tailscaleURL = AppSettings.translation.telemetryTailscaleURL.get()
@@ -494,6 +495,19 @@ private struct TranslationTelemetrySectionView: View {
                 }
             }
             .disabled(isSyncingNow || (status?.pendingCount ?? 0) == 0)
+
+            if let dashboardURL = evalDashboardURL {
+                Button {
+                    openURL(dashboardURL)
+                } label: {
+                    HStack {
+                        Text(NSLocalizedString("TRANSLATION_TELEMETRY_OPEN_DASHBOARD"))
+                        Spacer()
+                        Image(systemName: "arrow.up.right.square")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
         } header: {
             Text(NSLocalizedString("TRANSLATION_TELEMETRY_SECTION"))
         } footer: {
@@ -527,6 +541,16 @@ private struct TranslationTelemetrySectionView: View {
             case .waitingForTailscaleOrHomeNetwork:
                 return .orange
         }
+    }
+
+    private var evalDashboardURL: URL? {
+        if let candidate = status?.route.candidates.first {
+            return candidate.appendingPathComponent("eval")
+        }
+        let fallbackBase = LocalLLMModel.normalizedServerBaseURL(
+            AppSettings.translation.localModelServerURL.get()
+        )
+        return URL(string: fallbackBase)?.appendingPathComponent("eval")
     }
 
     private func commitTailscaleURL() {

@@ -1010,5 +1010,6 @@
 "TRANSLATION_TELEMETRY_PENDING" = "Pending Logs";
 "TRANSLATION_TELEMETRY_LAST_SYNC" = "Last Synced";
 "TRANSLATION_TELEMETRY_SYNC_NOW" = "Sync Pending Logs Now";
+"TRANSLATION_TELEMETRY_OPEN_DASHBOARD" = "Open Live Evaluation Dashboard";
 "TRANSLATION_TELEMETRY_SERVER_UNREACHABLE" = "Mac collector server is currently unreachable.";
 "TRANSLATION_TELEMETRY_FOOTER" = "Automatically syncs translated chapters to your Mac over Tailscale when active, or waits until connected to your home network.";

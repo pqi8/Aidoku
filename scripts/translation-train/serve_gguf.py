@@ -26,6 +26,7 @@ from typing import Any
 
 DEFAULT_EXPORT_DIR = Path("/Users/pqi-mbp/aidoku-translation-train/exports")
 DEFAULT_LOGS_DIR = Path("/Users/pqi-mbp/aidoku-translation-train/live_logs")
+DEFAULT_EVAL_DIR = Path("/Users/pqi-mbp/aidoku-translation-train/reports/live_eval_latest")
 RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 MAX_LOG_BODY_BYTES = 8 * 1024 * 1024
 
@@ -152,14 +153,18 @@ def parse_telemetry_payload(raw_body: bytes) -> list[dict[str, Any]]:
 class RangeHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     log_store: TelemetryLogStore | None = None
+    eval_dir: Path = DEFAULT_EVAL_DIR
 
-    def _send_json(self, status: int, data: dict[str, Any]) -> None:
-        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    def _send_bytes(self, status: int, content_type: str, payload: bytes) -> None:
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+    def _send_json(self, status: int, data: dict[str, Any]) -> None:
+        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(status, "application/json; charset=utf-8", payload)
 
     def end_headers(self) -> None:
         self.send_header("Accept-Ranges", "bytes")
@@ -228,6 +233,31 @@ class RangeHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self._send_json(503, {"ok": False, "error": "Telemetry store not configured"})
                 return
             self._send_json(200, {"ok": True, **self.log_store.stats()})
+            return
+
+        if route in ("/eval", "/eval/"):
+            report_file = self.eval_dir / "report.html"
+            if report_file.is_file():
+                self._send_bytes(200, "text/html; charset=utf-8", report_file.read_bytes())
+            else:
+                placeholder = (
+                    "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                    "<title>Aidoku Live Evaluation</title>"
+                    "<style>body{font-family:-apple-system,sans-serif;background:#0f1117;color:#e6edf3;padding:32px;}</style></head>"
+                    "<body><h1>Aidoku Live Evaluation</h1>"
+                    "<p>Automated evaluator is active and waiting for the first synced chapter from Aidoku.</p></body></html>"
+                ).encode("utf-8")
+                self._send_bytes(200, "text/html; charset=utf-8", placeholder)
+            return
+
+        if route in ("/eval/summary.json", "/eval/dpo_candidates.jsonl", "/eval/live_eval_dataset.jsonl"):
+            fname = route.rsplit("/", 1)[-1]
+            target = self.eval_dir / fname
+            if not target.is_file():
+                self._send_json(404, {"ok": False, "error": f"{fname} not generated yet"})
+                return
+            ctype = "application/json; charset=utf-8" if fname.endswith(".json") else "application/x-ndjson; charset=utf-8"
+            self._send_bytes(200, ctype, target.read_bytes())
             return
 
         range_hdr = self.headers.get("Range")
@@ -345,11 +375,13 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=11436)
     ap.add_argument("--dir", type=Path, default=DEFAULT_EXPORT_DIR)
     ap.add_argument("--logs-dir", type=Path, default=DEFAULT_LOGS_DIR)
+    ap.add_argument("--eval-dir", type=Path, default=DEFAULT_EVAL_DIR)
     ap.add_argument("--install-launchd", action="store_true")
     args = ap.parse_args()
 
     args.dir.mkdir(parents=True, exist_ok=True)
     args.logs_dir.mkdir(parents=True, exist_ok=True)
+    args.eval_dir.mkdir(parents=True, exist_ok=True)
     if args.install_launchd:
         install_launch_agent(args.port, args.dir, args.logs_dir, sys.executable)
     else:
@@ -357,7 +389,7 @@ if __name__ == "__main__":
         handler_cls = type(
             "BoundRangeHTTPRequestHandler",
             (RangeHTTPRequestHandler,),
-            {"log_store": store},
+            {"log_store": store, "eval_dir": args.eval_dir},
         )
         handler = functools.partial(handler_cls, directory=str(args.dir))
         with ThreadingTCPServer((args.host, args.port), handler) as httpd:

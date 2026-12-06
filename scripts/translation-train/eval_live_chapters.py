@@ -23,8 +23,10 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime as dt
+import fcntl
 import html
 import json
+import os
 import re
 import subprocess
 import sys
@@ -40,10 +42,15 @@ from aidoku_prompts import clean_single_response, parse_batch_response, render_c
 
 DEFAULT_LOGS_JSONL = Path("/Users/pqi-mbp/aidoku-translation-train/live_logs/events.jsonl")
 DEFAULT_CACHE_JSONL = Path("/Users/pqi-mbp/aidoku-translation-train/live_logs/teacher_audit_cache.jsonl")
+DEFAULT_STATE_JSON = Path("/Users/pqi-mbp/aidoku-translation-train/live_logs/eval_state.json")
+DEFAULT_LOCK_FILE = Path("/Users/pqi-mbp/aidoku-translation-train/live_logs/.eval.lock")
 DEFAULT_REPORTS_DIR = Path("/Users/pqi-mbp/aidoku-translation-train/reports")
+DEFAULT_LATEST_DIR = DEFAULT_REPORTS_DIR / "live_eval_latest"
 DEFAULT_LLAMA_SERVER = Path("/Users/pqi-mbp/aidoku-translation-train/tools/llama-b12887/llama-server")
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_TEACHER_MODEL = "gemma4:26b"
+RETRAIN_DPO_THRESHOLD = 150
+RETRAIN_SERIES_THRESHOLD = 3
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -469,15 +476,35 @@ def render_html_report(
             )
         compare_summary_html = "<h2>Candidate GGUF Replay (Exact iOS Metal Greedy)</h2><div class='grid'>" + "".join(cards) + "</div>"
 
+    readiness = summary.get("readiness") or {}
+    readiness_cls = {
+        "ready": "banner-ready",
+        "ocr_action": "banner-warn",
+        "collecting": "banner-info",
+    }.get(readiness.get("status", "collecting"), "banner-info")
+    readiness_html = (
+        f"<div class='banner {readiness_cls}'>"
+        f"<strong>{esc(readiness.get('headline', 'Auto-Eval Active'))}</strong>"
+        f"<div class='muted' style='margin-top:4px;color:#c9d1d9;'>{esc(readiness.get('detail', ''))}</div>"
+        "</div>"
+        if readiness
+        else ""
+    )
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Aidoku Live Translation Evaluation</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f1117; color: #e6edf3; margin: 24px; line-height: 1.45; }}
   h1, h2 {{ margin-top: 24px; }}
-  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin: 16px 0; }}
+  .banner {{ border-radius: 10px; padding: 14px 16px; margin: 16px 0; border: 1px solid #30363d; }}
+  .banner-ready {{ background: #12261e; border-color: #2ea043; }}
+  .banner-warn {{ background: #2b2111; border-color: #d29922; }}
+  .banner-info {{ background: #151d2a; border-color: #388bfd; }}
+  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin: 16px 0; }}
   .card {{ background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 14px; }}
   .metric {{ font-size: 22px; font-weight: 700; margin-top: 4px; }}
   .muted {{ color: #8b949e; font-size: 12px; }}
@@ -498,6 +525,7 @@ def render_html_report(
 <body>
   <h1>Aidoku Live Chapter Evaluation Report</h1>
   <div class="muted">Generated {esc(summary['generatedAt'])} · Source: {esc(summary['logsPath'])} · Teacher: {esc(summary['teacherModel'] or 'disabled')}</div>
+  {readiness_html}
 
   <div class="grid">
     <div class="card"><div class="muted">Chapters / Pages</div><div class="metric">{summary['chapters']} / {summary['pages']}</div></div>
@@ -541,10 +569,156 @@ def render_html_report(
 """
 
 
+def check_ollama_model_ready(ollama_url: str, model: str) -> bool:
+    try:
+        with _NO_PROXY_OPENER.open(f"{ollama_url.rstrip('/')}/api/tags", timeout=3) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8"))
+        names = {str(m.get("name") or "") for m in data.get("models") or []}
+        return model in names or f"{model}:latest" in names
+    except Exception:
+        return False
+
+
+def compute_retrain_readiness(
+    dpo_candidates: list[dict[str, Any]],
+    chapter_rows: list[dict[str, Any]],
+    tot_ocr_bugs: int,
+    tot_bubbles: int,
+) -> dict[str, Any]:
+    unique_series = len({row.get("mangaTitle") or row.get("chapterKey") for row in chapter_rows})
+    dpo_count = len(dpo_candidates)
+    ocr_rate = (100.0 * tot_ocr_bugs / max(1, tot_bubbles)) if tot_bubbles else 0.0
+
+    if tot_bubbles == 0:
+        return {
+            "status": "collecting",
+            "readyForRetrain": False,
+            "headline": "Automated Evaluator Active — Waiting for Synced Chapters",
+            "detail": "Read chapters in Aidoku with translation on; logs sync automatically over Tailscale or Home Wi-Fi and are graded here within ~2 minutes.",
+            "dpoCount": 0,
+            "dpoTarget": RETRAIN_DPO_THRESHOLD,
+            "uniqueSeries": 0,
+            "seriesTarget": RETRAIN_SERIES_THRESHOLD,
+        }
+
+    if tot_ocr_bugs >= 10 and ocr_rate >= 5.0:
+        return {
+            "status": "ocr_action",
+            "readyForRetrain": False,
+            "headline": f"Gate 0 Action Needed: {tot_ocr_bugs} OCR / Filter Issues ({ocr_rate:.1f}%)",
+            "detail": "Fix OCR/watermark/normalization bugs in Swift before spending GPU hours retraining. Model error candidates are still being collected in parallel.",
+            "dpoCount": dpo_count,
+            "dpoTarget": RETRAIN_DPO_THRESHOLD,
+            "uniqueSeries": unique_series,
+            "seriesTarget": RETRAIN_SERIES_THRESHOLD,
+        }
+
+    if dpo_count >= RETRAIN_DPO_THRESHOLD and unique_series >= RETRAIN_SERIES_THRESHOLD:
+        return {
+            "status": "ready",
+            "readyForRetrain": True,
+            "headline": f"Ready for vNext Improvement ({dpo_count} verified DPO/eval fixes across {unique_series} series)",
+            "detail": "Accumulated enough high-signal production corrections for a targeted DPO/SFT refresh and eval_gguf_metal.py bake-off against v3.",
+            "dpoCount": dpo_count,
+            "dpoTarget": RETRAIN_DPO_THRESHOLD,
+            "uniqueSeries": unique_series,
+            "seriesTarget": RETRAIN_SERIES_THRESHOLD,
+        }
+
+    return {
+        "status": "collecting",
+        "readyForRetrain": False,
+        "headline": f"Auto-Monitoring Live Chapters ({dpo_count} / {RETRAIN_DPO_THRESHOLD} DPO fixes · {unique_series} / {RETRAIN_SERIES_THRESHOLD} series)",
+        "detail": "New chapters are automatically audited by gemma4:26b as they sync. Once thresholds are reached, you'll have a high-signal dataset for v4.",
+        "dpoCount": dpo_count,
+        "dpoTarget": RETRAIN_DPO_THRESHOLD,
+        "uniqueSeries": unique_series,
+        "seriesTarget": RETRAIN_SERIES_THRESHOLD,
+    }
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def install_launch_agent(
+    logs_jsonl: Path,
+    cache_jsonl: Path,
+    latest_dir: Path,
+    teacher_model: str,
+    ollama_url: str,
+    python_exe: str,
+) -> None:
+    plist_dir = Path.home() / "Library" / "LaunchAgents"
+    plist_dir.mkdir(parents=True, exist_ok=True)
+    plist_path = plist_dir / "com.pqi.aidoku-live-eval.plist"
+    script_path = Path(__file__).resolve()
+    log_path = logs_jsonl.parent.parent / "logs" / "live-eval.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    logs_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    if not logs_jsonl.exists():
+        logs_jsonl.touch()
+
+    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.pqi.aidoku-live-eval</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{python_exe}</string>
+        <string>{script_path}</string>
+        <string>--auto</string>
+        <string>--logs-jsonl</string>
+        <string>{logs_jsonl}</string>
+        <string>--cache-jsonl</string>
+        <string>{cache_jsonl}</string>
+        <string>--out-dir</string>
+        <string>{latest_dir}</string>
+        <string>--teacher-model</string>
+        <string>{teacher_model}</string>
+        <string>--ollama-url</string>
+        <string>{ollama_url}</string>
+    </array>
+    <key>WatchPaths</key>
+    <array>
+        <string>{logs_jsonl}</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>1800</integer>
+    <key>ThrottleInterval</key>
+    <integer>120</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{log_path}</string>
+    <key>StandardErrorPath</key>
+    <string>{log_path}</string>
+</dict>
+</plist>
+"""
+    plist_path.write_text(plist, encoding="utf-8")
+    uid = os.getuid()
+    domain = f"gui/{uid}"
+    service = f"{domain}/com.pqi.aidoku-live-eval"
+    os.system(f"launchctl bootout '{service}' 2>/dev/null || launchctl unload '{plist_path}' 2>/dev/null || true")
+    rc = os.system(f"launchctl bootstrap '{domain}' '{plist_path}' 2>/dev/null")
+    if rc != 0:
+        os.system(f"launchctl kickstart -k '{service}' 2>/dev/null || launchctl load -w '{plist_path}'")
+    print(f"Installed & started LaunchAgent: {plist_path}", flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Evaluate live Aidoku chapter translations and compare GGUF versions.")
     ap.add_argument("--logs-jsonl", type=Path, default=DEFAULT_LOGS_JSONL)
     ap.add_argument("--cache-jsonl", type=Path, default=DEFAULT_CACHE_JSONL)
+    ap.add_argument("--state-json", type=Path, default=DEFAULT_STATE_JSON)
     ap.add_argument("--out-dir", type=Path, default=None)
     ap.add_argument("--chapter", default=None, help="Filter chapters containing this substring.")
     ap.add_argument("--since", default=None, help="Only include events with ISO timestamp >= SINCE.")
@@ -552,6 +726,12 @@ def main() -> None:
     ap.add_argument("--ollama-url", default=DEFAULT_OLLAMA_URL)
     ap.add_argument("--teacher-model", default=DEFAULT_TEACHER_MODEL)
     ap.add_argument("--no-teacher", action="store_true", help="Skip Ollama shadow teacher audit (Gate 0 checks only).")
+    ap.add_argument(
+        "--auto",
+        action="store_true",
+        help="Automated incremental mode (file-locked, skips if unchanged, updates reports/live_eval_latest atomically).",
+    )
+    ap.add_argument("--install-launchd", action="store_true", help="Install & start com.pqi.aidoku-live-eval LaunchAgent.")
     ap.add_argument(
         "--compare-gguf",
         action="append",
@@ -562,9 +742,59 @@ def main() -> None:
     ap.add_argument("--base-port", type=int, default=18090)
     args = ap.parse_args()
 
+    if args.install_launchd:
+        install_launch_agent(
+            logs_jsonl=args.logs_jsonl,
+            cache_jsonl=args.cache_jsonl,
+            latest_dir=args.out_dir or DEFAULT_LATEST_DIR,
+            teacher_model=args.teacher_model,
+            ollama_url=args.ollama_url,
+            python_exe=sys.executable,
+        )
+        return
+
+    lock_handle = None
+    if args.auto:
+        lock_path = args.logs_jsonl.parent / ".eval.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_handle = lock_path.open("w")
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("[eval_live] Another automated eval run is already active; skipping.", flush=True)
+            return
+
+    try:
+        _run_eval(args)
+    finally:
+        if lock_handle is not None:
+            try:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_handle.close()
+
+
+def _run_eval(args: argparse.Namespace) -> None:
     ts_tag = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_dir = args.out_dir or (DEFAULT_REPORTS_DIR / f"live_eval_{ts_tag}")
+    out_dir = args.out_dir or (DEFAULT_LATEST_DIR if args.auto else (DEFAULT_REPORTS_DIR / f"live_eval_{ts_tag}"))
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    logs_stat = args.logs_jsonl.stat() if args.logs_jsonl.is_file() else None
+    logs_size = logs_stat.st_size if logs_stat else 0
+    logs_mtime = logs_stat.st_mtime if logs_stat else 0.0
+
+    if args.auto and args.state_json.is_file() and (out_dir / "report.html").is_file():
+        try:
+            prev_state = json.loads(args.state_json.read_text(encoding="utf-8"))
+            if (
+                prev_state.get("logsSize") == logs_size
+                and prev_state.get("logsMtime") == logs_mtime
+                and prev_state.get("teacherComplete") is True
+            ):
+                print(f"[eval_live] Up to date (logsSize={logs_size}); skipping.", flush=True)
+                return
+        except Exception:
+            pass
 
     events = parse_events(args.logs_jsonl, args.chapter, args.since)
     page_events = [e for e in events if e.get("kind") == "page_translation" and (e.get("bubbles") or [])]
@@ -590,22 +820,34 @@ def main() -> None:
 
     teacher_cache = load_teacher_cache(args.cache_jsonl)
     teacher_results: dict[str, list[dict[str, Any]]] = {}
+    teacher_enabled = not args.no_teacher
+    teacher_complete = True
 
-    if not args.no_teacher and page_events:
-        print(f"[eval_live] Auditing {len(page_events)} pages with teacher={args.teacher_model}...", flush=True)
-        for idx, ev in enumerate(page_events, 1):
-            ev_id = str(ev.get("eventId") or f"idx-{idx}")
-            ck = f"{args.teacher_model}|{ev_id}"
-            if ck in teacher_cache:
-                teacher_results[ev_id] = teacher_cache[ck]
-                continue
-            try:
-                judgments = audit_page_with_teacher(args.ollama_url, args.teacher_model, ev)
-                if judgments is not None:
-                    teacher_results[ev_id] = judgments
-                    append_teacher_cache(args.cache_jsonl, ck, judgments)
-            except Exception as exc:
-                print(f"[eval_live] Warning: teacher failed on page {idx}/{len(page_events)}: {exc}", flush=True)
+    if teacher_enabled and page_events:
+        uncached = [ev for ev in page_events if f"{args.teacher_model}|{ev.get('eventId') or ''}" not in teacher_cache]
+        ollama_ready = True if not uncached else check_ollama_model_ready(args.ollama_url, args.teacher_model)
+        if uncached and not ollama_ready:
+            print(f"[eval_live] Ollama/{args.teacher_model} not reachable; running Gate 0 checks and will retry teacher later.", flush=True)
+            teacher_complete = False
+        else:
+            if uncached:
+                print(f"[eval_live] Auditing {len(uncached)} new page(s) ({len(page_events)} total) with teacher={args.teacher_model}...", flush=True)
+            for idx, ev in enumerate(page_events, 1):
+                ev_id = str(ev.get("eventId") or f"idx-{idx}")
+                ck = f"{args.teacher_model}|{ev_id}"
+                if ck in teacher_cache:
+                    teacher_results[ev_id] = teacher_cache[ck]
+                    continue
+                try:
+                    judgments = audit_page_with_teacher(args.ollama_url, args.teacher_model, ev)
+                    if judgments is not None:
+                        teacher_results[ev_id] = judgments
+                        append_teacher_cache(args.cache_jsonl, ck, judgments)
+                    else:
+                        teacher_complete = False
+                except Exception as exc:
+                    print(f"[eval_live] Warning: teacher failed on page {idx}/{len(page_events)}: {exc}", flush=True)
+                    teacher_complete = False
 
     # Optional candidate GGUF replays
     compare_runs: list[dict[str, Any]] = []
@@ -797,10 +1039,13 @@ def main() -> None:
     }
     issue_items.sort(key=lambda x: priority.get(x["category"], 9))
 
+    readiness = compute_retrain_readiness(dpo_candidates, chapter_rows, tot_ocr_bugs, tot_bubbles)
+
     summary = {
         "generatedAt": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
         "logsPath": str(args.logs_jsonl),
         "teacherModel": None if args.no_teacher else args.teacher_model,
+        "teacherComplete": teacher_complete,
         "chapters": len(chapter_rows),
         "pages": len(page_events),
         "bubbles": tot_bubbles,
@@ -811,19 +1056,42 @@ def main() -> None:
         "ocrBugs": tot_ocr_bugs,
         "dpoCandidates": len(dpo_candidates),
         "liveEvalRows": len(live_eval_rows),
+        "readiness": readiness,
         "comparisons": [{k: v for k, v in c.items() if k != "outputsByEvent"} for c in compare_runs],
         "chapterRows": chapter_rows,
     }
 
-    (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    with (out_dir / "dpo_candidates.jsonl").open("w", encoding="utf-8") as f:
-        for row in dpo_candidates:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    with (out_dir / "live_eval_dataset.jsonl").open("w", encoding="utf-8") as f:
-        for row in live_eval_rows:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    atomic_write_text(out_dir / "summary.json", json.dumps(summary, ensure_ascii=False, indent=2))
+    atomic_write_text(
+        out_dir / "dpo_candidates.jsonl",
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in dpo_candidates),
+    )
+    atomic_write_text(
+        out_dir / "live_eval_dataset.jsonl",
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in live_eval_rows),
+    )
     report_path = out_dir / "report.html"
-    report_path.write_text(render_html_report(summary, chapter_rows, issue_items, compare_labels), encoding="utf-8")
+    atomic_write_text(report_path, render_html_report(summary, chapter_rows, issue_items, compare_labels))
+
+    if args.auto:
+        atomic_write_text(
+            args.state_json,
+            json.dumps(
+                {
+                    "lastRunAt": summary["generatedAt"],
+                    "logsSize": logs_size,
+                    "logsMtime": logs_mtime,
+                    "teacherComplete": teacher_complete,
+                    "chapters": summary["chapters"],
+                    "pages": summary["pages"],
+                    "bubbles": summary["bubbles"],
+                    "dpoCandidates": summary["dpoCandidates"],
+                    "readiness": readiness,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+        )
 
     print(
         f"[eval_live] Done: chapters={summary['chapters']} pages={summary['pages']} "
