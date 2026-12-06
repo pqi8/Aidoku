@@ -149,6 +149,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         )
         AppSettings.registerDefaults()
 
+        if #available(iOS 18.0, *) {
+            Task {
+                _ = await TranslationTelemetryLogger.shared.flushPending(force: false)
+            }
+        }
+
         // PlayCover fix: eagerly initialize the Core Data stack on the main thread
         // before any background migration task touches it. The `lazy var container`
         // and the singleton's init are not thread-safe; under PlayCover's timing the

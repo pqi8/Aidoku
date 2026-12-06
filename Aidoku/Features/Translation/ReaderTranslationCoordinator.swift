@@ -105,9 +105,11 @@ final class ReaderTranslationCoordinator {
         }
         #endif
         updateBarButtonAppearance()
+        registerCurrentChapterMetadata()
     }
 
     func configureReader() {
+        registerCurrentChapterMetadata()
         let active = isActiveForCurrentChapter
         lastActiveState = active
         lastEngineSignature = AppSettings.translation.activeEngineSignature
@@ -131,6 +133,7 @@ final class ReaderTranslationCoordinator {
     }
 
     func handleChapterPagesUpdated(pages: [Page], startPage: Int) {
+        registerCurrentChapterMetadata()
         currentChapterPages = pages.filter { $0.type == .imagePage && !$0.isTextPage }
         currentPageNumber = max(1, startPage)
         guard isActiveForCurrentChapter, AppSettings.translation.pretranslateChapter.get() else {
@@ -585,6 +588,17 @@ private extension ReaderTranslationCoordinator {
             self?.retranslateCurrentPage()
         }
 
+        let flagIssueActions = TranslationIssueReason.allCases.map { reason in
+            UIAction(title: reason.localizedTitle) { [weak self] _ in
+                self?.flagCurrentPageIssue(reason)
+            }
+        }
+        let flagIssueMenu = UIMenu(
+            title: NSLocalizedString("TRANSLATION_FLAG_PAGE"),
+            image: UIImage(systemName: "flag"),
+            children: flagIssueActions
+        )
+
         let downloadPackActions = ComicSourceLanguage.allCases.map { language in
             UIAction(title: language.displayName) { [weak self] _ in
                 self?.downloadLanguagePack(for: language)
@@ -599,7 +613,7 @@ private extension ReaderTranslationCoordinator {
         let actionsMenu = UIMenu(
             title: "",
             options: .displayInline,
-            children: [chapterTranslationAction, retranslateAction, downloadPacksMenu]
+            children: [chapterTranslationAction, retranslateAction, flagIssueMenu, downloadPacksMenu]
         )
 
         return [engineMenu, remoteModelMenu, localModelMenu, sourceLanguageMenu, actionsMenu]
@@ -783,7 +797,63 @@ private extension ReaderTranslationCoordinator {
         owner.present(alert, animated: true)
     }
 
+    func registerCurrentChapterMetadata() {
+        guard let owner else { return }
+        let chapterKey = owner.currentChapterIdentifier
+        let metadata = TranslationChapterMetadata(
+            sourceId: owner.manga.sourceKey,
+            mangaId: owner.manga.key,
+            mangaTitle: owner.manga.title,
+            chapterId: owner.chapter.key,
+            chapterTitle: owner.chapter.title,
+            chapterNumber: owner.chapter.chapterNumber,
+            chapterLanguage: owner.currentChapterLanguage,
+            chapterURL: owner.chapter.url?.absoluteString
+        )
+        Task {
+            await TranslationTelemetryLogger.shared.registerChapterMetadata(metadata, forChapterKey: chapterKey)
+        }
+    }
+
+    func currentPageIdentifierForTelemetry() -> (pageIndex: Int?, pageIdentifier: String?) {
+        let zeroBased = currentPageNumber - 1
+        guard zeroBased >= 0, zeroBased < currentChapterPages.count else {
+            return (currentPageNumber > 0 ? zeroBased : nil, nil)
+        }
+        let page = currentChapterPages[zeroBased]
+        return (page.index, page.comicTranslationIdentifier())
+    }
+
+    func flagCurrentPageIssue(_ reason: TranslationIssueReason) {
+        guard let chapterKey = owner?.currentChapterIdentifier else { return }
+        registerCurrentChapterMetadata()
+        let (pageIndex, pageIdentifier) = currentPageIdentifierForTelemetry()
+        let engineSignature = AppSettings.translation.activeEngineSignature
+        Task {
+            await TranslationTelemetryLogger.shared.recordFlagIssue(
+                chapterKey: chapterKey,
+                pageIdentifier: pageIdentifier,
+                pageIndex: pageIndex,
+                engineId: engineSignature,
+                reason: reason
+            )
+        }
+    }
+
     func retranslateCurrentPage() {
+        if let chapterKey = owner?.currentChapterIdentifier {
+            registerCurrentChapterMetadata()
+            let (pageIndex, pageIdentifier) = currentPageIdentifierForTelemetry()
+            let engineSignature = AppSettings.translation.activeEngineSignature
+            Task {
+                await TranslationTelemetryLogger.shared.recordRetranslatePage(
+                    chapterKey: chapterKey,
+                    pageIdentifier: pageIdentifier,
+                    pageIndex: pageIndex,
+                    engineId: engineSignature
+                )
+            }
+        }
         ensureActiveForMenuAction()
         updateBarButtonAppearance()
         (owner?.reader as? ReaderTranslationReader)?.refreshComicTranslation(force: true)
@@ -791,8 +861,22 @@ private extension ReaderTranslationCoordinator {
 
     func selectEngine(_ mode: TranslationEngineMode) {
         let chapterKey = owner?.currentChapterIdentifier
+        let previousSignature = lastEngineSignature
+        let pageIndex = currentPageIdentifierForTelemetry().pageIndex
         AppSettings.translation.engine.set(mode)
         lastEngineSignature = AppSettings.translation.activeEngineSignature
+        let newSignature = lastEngineSignature
+        if let chapterKey {
+            registerCurrentChapterMetadata()
+            Task {
+                await TranslationTelemetryLogger.shared.recordEngineSwitch(
+                    chapterKey: chapterKey,
+                    pageIndex: pageIndex,
+                    from: previousSignature,
+                    to: newSignature
+                )
+            }
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
             await ComicTranslationService.shared.clearChapterHistory(for: chapterKey)
@@ -805,9 +889,23 @@ private extension ReaderTranslationCoordinator {
 
     func selectLocalModel(_ model: LocalLLMModel) {
         let chapterKey = owner?.currentChapterIdentifier
+        let previousSignature = lastEngineSignature
+        let pageIndex = currentPageIdentifierForTelemetry().pageIndex
         AppSettings.translation.localModel.set(model)
         AppSettings.translation.engine.set(.localLLM)
         lastEngineSignature = AppSettings.translation.activeEngineSignature
+        let newSignature = lastEngineSignature
+        if let chapterKey {
+            registerCurrentChapterMetadata()
+            Task {
+                await TranslationTelemetryLogger.shared.recordEngineSwitch(
+                    chapterKey: chapterKey,
+                    pageIndex: pageIndex,
+                    from: previousSignature,
+                    to: newSignature
+                )
+            }
+        }
         if case .downloading = LlamaCPPModelManager.shared.states[model] {
             showBanner(kind: .downloadingLocalModel(model))
         }
@@ -823,9 +921,23 @@ private extension ReaderTranslationCoordinator {
 
     func selectRemoteModel(_ modelName: String) {
         let chapterKey = owner?.currentChapterIdentifier
+        let previousSignature = lastEngineSignature
+        let pageIndex = currentPageIdentifierForTelemetry().pageIndex
         AppSettings.translation.remoteModel.set(modelName)
         AppSettings.translation.engine.set(.remoteLLM)
         lastEngineSignature = AppSettings.translation.activeEngineSignature
+        let newSignature = lastEngineSignature
+        if let chapterKey {
+            registerCurrentChapterMetadata()
+            Task {
+                await TranslationTelemetryLogger.shared.recordEngineSwitch(
+                    chapterKey: chapterKey,
+                    pageIndex: pageIndex,
+                    from: previousSignature,
+                    to: newSignature
+                )
+            }
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
             await ComicTranslationService.shared.clearChapterHistory(for: chapterKey)
@@ -838,6 +950,19 @@ private extension ReaderTranslationCoordinator {
 
     func selectSourceLanguageOverride(_ language: ComicSourceLanguage?) {
         let chapterKey = owner?.currentChapterIdentifier
+        let pageIndex = currentPageIdentifierForTelemetry().pageIndex
+        let engineSignature = AppSettings.translation.activeEngineSignature
+        if let chapterKey {
+            registerCurrentChapterMetadata()
+            Task {
+                await TranslationTelemetryLogger.shared.recordLanguageOverride(
+                    chapterKey: chapterKey,
+                    pageIndex: pageIndex,
+                    language: language,
+                    engineId: engineSignature
+                )
+            }
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
             if let language {

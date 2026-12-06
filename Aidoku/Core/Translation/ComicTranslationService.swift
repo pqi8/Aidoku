@@ -20,6 +20,7 @@ actor ComicTranslationService {
 
     private let cache: ComicTranslationCache
     private let languageLock: ComicChapterLanguageLock
+    private let telemetryLogger: TranslationTelemetryLogger?
     private let llmAvailabilityProvider: @Sendable () -> Bool
     private let primaryEngineBuilder: (@Sendable (TranslationEngineMode) -> (
         primary: any ComicTranslationEngine,
@@ -32,6 +33,7 @@ actor ComicTranslationService {
     init(
         cache: ComicTranslationCache = .shared,
         languageLock: ComicChapterLanguageLock = .shared,
+        telemetryLogger: TranslationTelemetryLogger? = .shared,
         llmAvailabilityProvider: (@Sendable () -> Bool)? = nil,
         primaryEngineBuilder: (@Sendable (TranslationEngineMode) -> (
             primary: any ComicTranslationEngine,
@@ -40,6 +42,7 @@ actor ComicTranslationService {
     ) {
         self.cache = cache
         self.languageLock = languageLock
+        self.telemetryLogger = telemetryLogger
         self.llmAvailabilityProvider = llmAvailabilityProvider ?? { Self.defaultIsLLMAvailable() }
         self.primaryEngineBuilder = primaryEngineBuilder
     }
@@ -104,6 +107,7 @@ actor ComicTranslationService {
             return cached
         }
 
+        let translationStart = Date()
         let effectiveLanguageHint = await languageLock.effectiveLanguageHint(
             for: chapterKey,
             explicitChapterLanguage: context.chapterLanguage
@@ -230,6 +234,41 @@ actor ComicTranslationService {
         )
         recordChapterHistory(for: chapterKey, lines: translatedBubbles.map(\.translatedText))
         await cache.store(result)
+
+        if let telemetryLogger, !translatedBubbles.isEmpty {
+            let latencyMs = max(0, Int((Date().timeIntervalSince(translationStart) * 1000).rounded()))
+            let sourceById = Dictionary(uniqueKeysWithValues: extracted.bubbles.map { ($0.id, $0) })
+            let bubbleLogs = translatedBubbles.map { translated -> TranslationBubbleLog in
+                let sourceBubble = sourceById[translated.id]
+                let bubbleLanguage = sourceBubble?.sourceLanguage ?? detectedLanguage
+                let normalized = ComicLanguageDetector.normalizeForTranslation(
+                    translated.originalText,
+                    language: bubbleLanguage
+                )
+                return TranslationBubbleLog(
+                    id: translated.id,
+                    rawOCRText: translated.originalText,
+                    normalizedText: normalized,
+                    translatedText: translated.translatedText,
+                    normalizedRect: translated.normalizedRect,
+                    isArtworkBackdrop: translated.isArtworkBackdrop,
+                    sourceLanguage: bubbleLanguage.rawValue
+                )
+            }
+            Task {
+                await telemetryLogger.recordPageTranslation(
+                    chapterKey: chapterKey,
+                    pageIdentifier: context.pageIdentifier,
+                    engineId: usedEngineId,
+                    sourceLanguage: detectedLanguage.rawValue,
+                    targetLanguage: "en",
+                    latencyMs: latencyMs,
+                    previousBubbles: previousLines,
+                    bubbles: bubbleLogs
+                )
+            }
+        }
+
         return result
     }
 

@@ -31,6 +31,7 @@ struct TranslationSettingsDetailView: View {
             RemoteLLMServerSectionView()
             LocalTranslationModelsSection()
             offlinePacksSection
+            TranslationTelemetrySectionView()
             cacheSection
         }
         .background { packDownloadHost }
@@ -409,5 +410,137 @@ private struct RemoteLLMServerSectionView: View {
         AppSettings.translation.engine.set(.remoteLLM)
         selectedEngine = .remoteLLM
         NotificationCenter.default.post(name: .translationSettingsChanged, object: nil)
+    }
+}
+
+@available(iOS 18.0, *)
+private struct TranslationTelemetrySectionView: View {
+    @Environment(\.scenePhase) private var scenePhase
+
+    @State private var telemetryEnabled = AppSettings.translation.telemetryEnabled.get()
+    @State private var tailscaleURL = AppSettings.translation.telemetryTailscaleURL.get()
+    @State private var status: TranslationTelemetryStatus?
+    @State private var isSyncingNow = false
+
+    var body: some View {
+        Section {
+            Toggle(NSLocalizedString("TRANSLATION_TELEMETRY_ENABLE"), isOn: $telemetryEnabled)
+                .onChange(of: telemetryEnabled) { newValue in
+                    AppSettings.translation.telemetryEnabled.set(newValue)
+                }
+
+            HStack(spacing: 12) {
+                Text(NSLocalizedString("TRANSLATION_TELEMETRY_TAILSCALE_URL"))
+                Spacer()
+                TextField(
+                    NSLocalizedString("TRANSLATION_TELEMETRY_TAILSCALE_PLACEHOLDER"),
+                    text: $tailscaleURL
+                )
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .multilineTextAlignment(.trailing)
+                .foregroundStyle(.secondary)
+                .onSubmit {
+                    commitTailscaleURL()
+                }
+            }
+            .onChange(of: tailscaleURL) { newValue in
+                AppSettings.translation.telemetryTailscaleURL.set(
+                    newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+            }
+
+            HStack {
+                Text(NSLocalizedString("TRANSLATION_TELEMETRY_ROUTE"))
+                Spacer()
+                Text(status?.route.displayLabel ?? NSLocalizedString("TRANSLATION_TELEMETRY_ROUTE_WAITING"))
+                    .foregroundStyle(routeColor)
+            }
+
+            HStack {
+                Text(NSLocalizedString("TRANSLATION_TELEMETRY_PENDING"))
+                Spacer()
+                Text("\(status?.pendingCount ?? 0)")
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+
+            if let lastSyncedAt = status?.lastSyncedAt {
+                HStack {
+                    Text(NSLocalizedString("TRANSLATION_TELEMETRY_LAST_SYNC"))
+                    Spacer()
+                    Text(lastSyncSummary(date: lastSyncedAt, routeLabel: status?.lastSyncRouteLabel))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Button {
+                commitTailscaleURL()
+                Task {
+                    isSyncingNow = true
+                    _ = await TranslationTelemetryLogger.shared.flushPending(force: true)
+                    status = await TranslationTelemetryLogger.shared.status()
+                    isSyncingNow = false
+                }
+            } label: {
+                HStack {
+                    Text(NSLocalizedString("TRANSLATION_TELEMETRY_SYNC_NOW"))
+                    Spacer()
+                    if isSyncingNow || status?.isSyncing == true {
+                        ProgressView()
+                    }
+                }
+            }
+            .disabled(isSyncingNow || (status?.pendingCount ?? 0) == 0)
+        } header: {
+            Text(NSLocalizedString("TRANSLATION_TELEMETRY_SECTION"))
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(NSLocalizedString("TRANSLATION_TELEMETRY_FOOTER"))
+                if let lastError = status?.lastError {
+                    Text(lastError)
+                        .foregroundStyle(.red)
+                }
+            }
+        }
+        .task {
+            status = await TranslationTelemetryLogger.shared.status()
+        }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase == .active {
+                Task {
+                    status = await TranslationTelemetryLogger.shared.status()
+                }
+            }
+        }
+    }
+
+    private var routeColor: Color {
+        guard let route = status?.route else { return .secondary }
+        switch route {
+            case .tailscale:
+                return .green
+            case .homeLAN:
+                return .blue
+            case .waitingForTailscaleOrHomeNetwork:
+                return .orange
+        }
+    }
+
+    private func commitTailscaleURL() {
+        let trimmed = tailscaleURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let saved = trimmed.isEmpty ? "" : LocalLLMModel.normalizedServerBaseURL(trimmed)
+        tailscaleURL = saved
+        AppSettings.translation.telemetryTailscaleURL.set(saved)
+    }
+
+    private func lastSyncSummary(date: Date, routeLabel: String?) -> String {
+        let timeStr = date.formatted(date: .omitted, time: .shortened)
+        if let routeLabel, !routeLabel.isEmpty {
+            return "\(timeStr) · \(routeLabel)"
+        }
+        return timeStr
     }
 }

@@ -22,7 +22,9 @@ struct TranslationSettings: Sendable {
             overlayOpacity,
             fontScale,
             overlayPadding,
-            showStatusIndicator
+            showStatusIndicator,
+            telemetryEnabled,
+            telemetryTailscaleURL
         ]
     }
 
@@ -44,6 +46,8 @@ struct TranslationSettings: Sendable {
     let fontScale = SettingsKey<Double>("Translation.fontScale", default: 1)
     let overlayPadding = SettingsKey<Double>("Translation.overlayPadding", default: 4)
     let showStatusIndicator = SettingsKey<Bool>("Translation.showStatusIndicator", default: true)
+    let telemetryEnabled = SettingsKey<Bool>("Translation.telemetryEnabled", default: true)
+    let telemetryTailscaleURL = SettingsKey<String>("Translation.telemetryTailscaleURL", default: "")
 
     var activeEngineSignature: String {
         let currentEngine = engine.get()

@@ -1938,3 +1938,205 @@ private func makeTranslationTextPageImage(
         #expect(await slowEngine.recorder.callCount == 1)
     }
 }
+
+@Suite struct TranslationTelemetryTests {
+    @Test("Identifies Tailscale CGNAT IPv4 and ULA IPv6 ranges accurately")
+    func detectsTailscaleAddresses() {
+        // 100.64.0.1 and 100.127.255.254 are inside 100.64.0.0/10
+        #expect(TranslationTailscaleDetector.isTailscaleIPv4(0x6440_0001))
+        #expect(TranslationTailscaleDetector.isTailscaleIPv4(0x647F_FFFE))
+        // 100.63.255.255 and 100.128.0.1 and 192.168.50.77 are outside
+        #expect(!TranslationTailscaleDetector.isTailscaleIPv4(0x643F_FFFF))
+        #expect(!TranslationTailscaleDetector.isTailscaleIPv4(0x6480_0001))
+        #expect(!TranslationTailscaleDetector.isTailscaleIPv4(0xC0A8_324D))
+
+        // fd7a:115c:a1e0::1 is Tailscale IPv6; fe80::1 is link-local
+        #expect(TranslationTailscaleDetector.isTailscaleIPv6([0xFD, 0x7A, 0x11, 0x5C, 0xA1, 0xE0, 0x00, 0x01]))
+        #expect(!TranslationTailscaleDetector.isTailscaleIPv6([0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]))
+    }
+
+    @Test("Prefers Tailscale when available and waits on cellular when Tailscale is off")
+    func resolvesTailscaleAndHomeLANRoutes() {
+        let cellularWithTailscale = TranslationSyncNetworkState(
+            isSatisfied: true,
+            usesWiFi: false,
+            usesWiredEthernet: false,
+            usesCellular: true,
+            usesOther: true,
+            hasTailscaleInterface: true
+        )
+        let routeWithCustomTS = TranslationTailscaleDetector.resolveRoute(
+            network: cellularWithTailscale,
+            tailscaleURLString: "http://100.88.1.5:11436",
+            homeLANURLString: "http://192.168.50.77:11436"
+        )
+        #expect(
+            routeWithCustomTS == .tailscale(candidates: [
+                URL(string: "http://100.88.1.5:11436")!,
+                URL(string: "http://192.168.50.77:11436")!
+            ])
+        )
+
+        let routeSubnetRouterOnly = TranslationTailscaleDetector.resolveRoute(
+            network: cellularWithTailscale,
+            tailscaleURLString: "",
+            homeLANURLString: "http://192.168.50.77:11436"
+        )
+        #expect(
+            routeSubnetRouterOnly == .tailscale(candidates: [
+                URL(string: "http://192.168.50.77:11436")!
+            ])
+        )
+
+        let cellularWithoutTailscale = TranslationSyncNetworkState(
+            isSatisfied: true,
+            usesWiFi: false,
+            usesWiredEthernet: false,
+            usesCellular: true,
+            usesOther: false,
+            hasTailscaleInterface: false
+        )
+        let waitingRoute = TranslationTailscaleDetector.resolveRoute(
+            network: cellularWithoutTailscale,
+            tailscaleURLString: "http://100.88.1.5:11436",
+            homeLANURLString: "http://192.168.50.77:11436"
+        )
+        #expect(waitingRoute == .waitingForTailscaleOrHomeNetwork)
+
+        let homeWiFiNoTailscale = TranslationSyncNetworkState(
+            isSatisfied: true,
+            usesWiFi: true,
+            usesWiredEthernet: false,
+            usesCellular: false,
+            usesOther: false,
+            hasTailscaleInterface: false
+        )
+        let homeRoute = TranslationTailscaleDetector.resolveRoute(
+            network: homeWiFiNoTailscale,
+            tailscaleURLString: "http://100.88.1.5:11436",
+            homeLANURLString: "http://192.168.50.77:11436"
+        )
+        #expect(
+            homeRoute == .homeLAN(candidates: [
+                URL(string: "http://192.168.50.77:11436")!
+            ])
+        )
+    }
+
+    @available(iOS 18.0, *)
+    @Test("Spools events while on cellular and flushes over Tailscale when connected")
+    func spoolsAndFlushesOverTailscale() async throws {
+        final class NetworkBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var state: TranslationSyncNetworkState
+            var requests: [URL] = []
+
+            init(_ initial: TranslationSyncNetworkState) {
+                self.state = initial
+            }
+
+            func get() -> TranslationSyncNetworkState {
+                lock.lock()
+                defer { lock.unlock() }
+                return state
+            }
+
+            func set(_ newState: TranslationSyncNetworkState) {
+                lock.lock()
+                state = newState
+                lock.unlock()
+            }
+
+            func recordRequest(_ url: URL) {
+                lock.lock()
+                requests.append(url)
+                lock.unlock()
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TranslationTelemetryTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let netBox = NetworkBox(
+            TranslationSyncNetworkState(
+                isSatisfied: true,
+                usesWiFi: false,
+                usesWiredEthernet: false,
+                usesCellular: true,
+                usesOther: false,
+                hasTailscaleInterface: false
+            )
+        )
+
+        let logger = TranslationTelemetryLogger(
+            spoolDirectoryURL: tempDir,
+            transport: { request in
+                let url = request.url!
+                netBox.recordRequest(url)
+                let body: Data
+                if url.path.hasSuffix("/healthz") {
+                    body = Data(#"{"ok":true,"telemetry":true}"#.utf8)
+                } else {
+                    body = Data(#"{"ok":true,"accepted":1}"#.utf8)
+                }
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: nil
+                )!
+                return (body, http)
+            },
+            networkProvider: { netBox.get() },
+            tailscaleURLProvider: { "http://100.88.1.5:11436" },
+            homeLANURLProvider: { "http://192.168.50.77:11436" },
+            enabledProvider: { true },
+            enableSystemMonitors: false
+        )
+
+        await logger.recordPageTranslation(
+            chapterKey: "toontop|ch-71",
+            pageIdentifier: "toontop|ch-71|0|https://example.com/p0.jpg",
+            engineId: "local-gguf-qwen35-4b-aidoku-v3-q4",
+            sourceLanguage: "ko",
+            targetLanguage: "en",
+            latencyMs: 420,
+            previousBubbles: ["Hey!"],
+            bubbles: [
+                TranslationBubbleLog(
+                    id: 1,
+                    rawOCRText: "잠깐만!",
+                    normalizedText: "잠깐만!",
+                    translatedText: "Wait a second!",
+                    normalizedRect: NormalizedRect(x: 0.1, y: 0.2, width: 0.3, height: 0.1),
+                    isArtworkBackdrop: false,
+                    sourceLanguage: "ko"
+                )
+            ]
+        )
+
+        // Cellular without Tailscale: must NOT attempt any upload
+        let flushedOnCellular = await logger.flushPending(force: true)
+        #expect(flushedOnCellular == 0)
+        #expect(netBox.requests.isEmpty)
+        #expect(await logger.status().pendingCount == 1)
+
+        // Turn Tailscale ON: must probe Tailscale URL first and flush the spooled event
+        netBox.set(
+            TranslationSyncNetworkState(
+                isSatisfied: true,
+                usesWiFi: false,
+                usesWiredEthernet: false,
+                usesCellular: true,
+                usesOther: true,
+                hasTailscaleInterface: true
+            )
+        )
+        let flushedOnTailscale = await logger.flushPending(force: true)
+        #expect(flushedOnTailscale == 1)
+        #expect(await logger.status().pendingCount == 0)
+        #expect(netBox.requests.first?.absoluteString == "http://100.88.1.5:11436/healthz")
+        #expect(netBox.requests.last?.absoluteString == "http://100.88.1.5:11436/api/translation-logs")
+    }
+}
