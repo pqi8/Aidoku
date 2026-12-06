@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""
+RTX 5090 BF16 LoRA Fine-Tuning Trainer for Aidoku Manhwa Translation Models.
+
+Modeled on `home-dashboard/scripts/train_qwen35_vlm_5090.py` and
+`pqi-voice-model/src/train_5090_peft.py`:
+- Supports `--arch exaone4 | hymt2 | qwen3 | qwen3_local`
+- Uses exact Aidoku prompt & chat template rendering via `aidoku_prompts.py`
+- Strict assistant-only loss masking (`labels = -100` on prompt tokens)
+- Best-val-loss checkpoint selection (prevents overfitting on small/medium splits)
+- Merges best LoRA adapter into `merged_bf16/` ready for GGUF export & eval
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import gc
+import json
+import math
+import random
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import torch
+from peft import LoraConfig, TaskType, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
+from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
+
+from aidoku_prompts import HY_EOS, render_chat_pair
+
+DEFAULT_MODELS = {
+    "exaone4": "LGAI-EXAONE/EXAONE-4.0-1.2B",
+    "hymt2": "tencent/Hy-MT2-1.8B",
+    "qwen3": "Qwen/Qwen3-8B",
+    "qwen3_local": "Qwen/Qwen3-4B",
+}
+
+DEFAULT_LRS = {
+    "exaone4": 1.5e-4,
+    "hymt2": 1.5e-4,
+    "qwen3": 8.0e-5,
+    "qwen3_local": 1.0e-4,
+}
+
+LORA_TARGETS = [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+]
+
+
+@contextmanager
+def keep_awake():
+    ES_CONTINUOUS = 0x80000000
+    ES_SYSTEM_REQUIRED = 0x00000001
+    is_win = sys.platform == "win32"
+    if is_win:
+        try:
+            ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+        except Exception:
+            pass
+    try:
+        yield
+    finally:
+        if is_win:
+            try:
+                ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+            except Exception:
+                pass
+
+
+def read_jsonl(path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if s:
+                rows.append(json.loads(s))
+    return rows
+
+
+def load_tokenized_examples(
+    path: Path,
+    tok: Any,
+    arch: str,
+    max_seq_len: int,
+    max_rows: int = 0,
+) -> tuple[list[tuple[list[int], list[int]]], int, dict[str, int]]:
+    rows = read_jsonl(path)
+    if max_rows > 0 and len(rows) > max_rows:
+        # Preserve balanced KO/ES sampling when capping validation rows
+        ko_rows = [r for r in rows if r.get("src_lang", "ko") == "ko"]
+        es_rows = [r for r in rows if r.get("src_lang", "ko") == "es"]
+        if ko_rows and es_rows:
+            half = max_rows // 2
+            rows = ko_rows[:half] + es_rows[: (max_rows - len(ko_rows[:half]))]
+        else:
+            rows = rows[:max_rows]
+    items: list[tuple[list[int], list[int]]] = []
+    skipped = 0
+    by_lang = {"ko": 0, "es": 0}
+    for row in rows:
+        src_lang = row.get("src_lang", "ko")
+        src_bubbles = row.get("src_bubbles") or row["ko_bubbles"]
+        prompt, completion = render_chat_pair(
+            arch=arch,
+            src_bubbles=src_bubbles,
+            prev_lines=row.get("prev_lines") or [],
+            en_targets=row["en_targets"],
+            src_lang=src_lang,
+        )
+        p_ids = tok.encode(prompt, add_special_tokens=False)
+        a_ids = tok.encode(completion, add_special_tokens=False)
+        full_ids = p_ids + a_ids
+        if not a_ids or len(full_ids) > max_seq_len:
+            skipped += 1
+            continue
+        labels = [-100] * len(p_ids) + a_ids
+        items.append((full_ids, labels))
+        by_lang[src_lang] = by_lang.get(src_lang, 0) + 1
+    return items, skipped, by_lang
+
+
+def verify_eos_tokenization(tok: Any, arch: str) -> None:
+    expected_eos = {"exaone4": "[|endofturn|]", "hymt2": HY_EOS, "qwen3": "<|im_end|>", "qwen3_local": "<|im_end|>"}[arch]
+    ids = tok.encode(expected_eos, add_special_tokens=False)
+    assert len(ids) == 1 and ids[0] == tok.eos_token_id, (
+        f"EOS mismatch for {arch}: encode({ascii(expected_eos)})={ids}, tok.eos_token_id={tok.eos_token_id}"
+    )
+    print(f"[train] Verified special EOS token for {arch}: {ascii(expected_eos)} -> id={ids[0]}", flush=True)
+
+
+def collate_batch(batch: list[tuple[list[int], list[int]]], pad_id: int, device: torch.device):
+    max_l = max(len(x[0]) for x in batch)
+    input_ids, attn_mask, labels = [], [], []
+    for ids, lbs in batch:
+        pad_n = max_l - len(ids)
+        input_ids.append(ids + [pad_id] * pad_n)
+        attn_mask.append([1] * len(ids) + [0] * pad_n)
+        labels.append(lbs + [-100] * pad_n)
+    return (
+        torch.tensor(input_ids, dtype=torch.long, device=device),
+        torch.tensor(attn_mask, dtype=torch.long, device=device),
+        torch.tensor(labels, dtype=torch.long, device=device),
+    )
+
+
+@torch.no_grad()
+def compute_val_loss(
+    model,
+    val_items: list[tuple[list[int], list[int]]],
+    pad_id: int,
+    batch_size: int,
+    device: torch.device,
+) -> float:
+    model.eval()
+    tot_nll = 0.0
+    tot_toks = 0
+    eval_bs = max(1, batch_size * 2)
+    for i in range(0, len(val_items), eval_bs):
+        batch = val_items[i : i + eval_bs]
+        inp, msk, lbs = collate_batch(batch, pad_id, device)
+        n_valid = int((lbs[:, 1:] != -100).sum().item())
+        if n_valid == 0:
+            continue
+        out = model(input_ids=inp, attention_mask=msk, labels=lbs)
+        tot_nll += float(out.loss.item()) * n_valid
+        tot_toks += n_valid
+    model.train()
+    return tot_nll / max(1, tot_toks)
+
+
+def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    ap = argparse.ArgumentParser(description="Train BF16 LoRA translator on RTX 5090.")
+    ap.add_argument("--arch", required=True, choices=("exaone4", "hymt2", "qwen3", "qwen3_local"))
+    ap.add_argument("--model", default="")
+    ap.add_argument("--train", type=Path, required=True)
+    ap.add_argument("--valid", type=Path, required=True)
+    ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument("--epochs", type=float, default=2.5)
+    ap.add_argument("--batch-size", type=int, default=4)
+    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--lr", type=float, default=0.0)
+    ap.add_argument("--rank", type=int, default=16)
+    ap.add_argument("--alpha", type=int, default=32)
+    ap.add_argument("--dropout", type=float, default=0.05)
+    ap.add_argument("--max-seq-len", type=int, default=1024)
+    ap.add_argument("--max-val-rows", type=int, default=300)
+    ap.add_argument("--grad-ckpt", action="store_true")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--force", action="store_true")
+    args = ap.parse_args()
+
+    model_id = args.model or DEFAULT_MODELS[args.arch]
+    lr = args.lr if args.lr > 0 else DEFAULT_LRS[args.arch]
+
+    merged_dir = args.out_dir / "merged_bf16"
+    metrics_path = args.out_dir / "train_metrics.json"
+    if not args.force and (merged_dir / "config.json").exists() and metrics_path.exists():
+        print(f"[train] Already complete at {args.out_dir}; skipping (--force to retrain).", flush=True)
+        return
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
+    device = torch.device("cuda:0")
+
+    with keep_awake():
+        t_start = time.perf_counter()
+        print(f"[train] Loading tokenizer & model {model_id} (arch={args.arch})...", flush=True)
+        tok = AutoTokenizer.from_pretrained(model_id)
+        verify_eos_tokenization(tok, args.arch)
+        pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+
+        train_items, train_skipped, train_by_lang = load_tokenized_examples(args.train, tok, args.arch, args.max_seq_len)
+        val_items, val_skipped, val_by_lang = load_tokenized_examples(
+            args.valid, tok, args.arch, args.max_seq_len, max_rows=args.max_val_rows
+        )
+        assert train_items and val_items, f"Empty splits: train={len(train_items)}, val={len(val_items)}"
+        print(
+            f"[train] Tokenized train={len(train_items)} {train_by_lang} (skipped={train_skipped}), "
+            f"val={len(val_items)} {val_by_lang} (skipped={val_skipped}), max_seq_len={args.max_seq_len}",
+            flush=True,
+        )
+
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id,
+            dtype=torch.bfloat16,
+            device_map="cuda:0",
+            use_kernels=False,
+        )
+        hidden_size = int(getattr(model.config, "hidden_size", 0) or 0)
+        use_ckpt = args.grad_ckpt or hidden_size >= 3072
+        model.config.use_cache = False
+        if use_ckpt:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            model.enable_input_require_grads()
+
+        lora_cfg = LoraConfig(
+            task_type=TaskType.CAUSAL_LM,
+            r=args.rank,
+            lora_alpha=args.alpha,
+            lora_dropout=args.dropout,
+            bias="none",
+            target_modules=LORA_TARGETS,
+        )
+        model = get_peft_model(model, lora_cfg)
+        model.print_trainable_parameters()
+
+        # Sort-bucketed or shuffled schedule
+        rng = random.Random(args.seed)
+        steps_per_epoch = math.ceil(len(train_items) / args.batch_size)
+        total_micro_steps = max(1, int(round(steps_per_epoch * args.epochs)))
+        total_opt_steps = max(1, math.ceil(total_micro_steps / args.grad_accum))
+        warmup_steps = max(5, int(round(0.05 * total_opt_steps)))
+        eval_interval = max(1, math.ceil((steps_per_epoch * 0.5) / args.grad_accum))
+
+        optimizer = torch.optim.AdamW(
+            [p for p in model.parameters() if p.requires_grad],
+            lr=lr,
+            weight_decay=0.01,
+        )
+        scheduler = get_cosine_schedule_with_warmup(
+            optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_opt_steps
+        )
+
+        init_val = compute_val_loss(model, val_items, pad_id, args.batch_size, device)
+        print(
+            f"[train] step=0/{total_opt_steps} init_val_loss={init_val:.4f} "
+            f"(lr={lr:.1e}, bs={args.batch_size}x{args.grad_accum}, grad_ckpt={use_ckpt})",
+            flush=True,
+        )
+
+        best_val = init_val
+        best_step = 0
+        best_peft_sd: dict[str, Any] = {
+            k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()
+        }
+        val_history: list[dict[str, Any]] = [{"opt_step": 0, "val_loss": round(init_val, 5)}]
+
+        schedule: list[tuple[list[int], list[int]]] = []
+        while len(schedule) < total_micro_steps * args.batch_size:
+            ep = list(train_items)
+            rng.shuffle(ep)
+            schedule.extend(ep)
+
+        model.train()
+        optimizer.zero_grad(set_to_none=True)
+        opt_step = 0
+        running_loss = 0.0
+        loss_cnt = 0
+
+        for micro_idx in range(total_micro_steps):
+            batch = schedule[micro_idx * args.batch_size : (micro_idx + 1) * args.batch_size]
+            inp, msk, lbs = collate_batch(batch, pad_id, device)
+            out = model(input_ids=inp, attention_mask=msk, labels=lbs)
+            loss = out.loss
+            running_loss += float(loss.item())
+            loss_cnt += 1
+            (loss / args.grad_accum).backward()
+
+            is_update = ((micro_idx + 1) % args.grad_accum == 0) or (micro_idx + 1 == total_micro_steps)
+            if is_update:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                opt_step += 1
+
+                if opt_step % 20 == 0 or opt_step == total_opt_steps:
+                    avg_tr = running_loss / max(1, loss_cnt)
+                    running_loss = 0.0
+                    loss_cnt = 0
+                    elapsed = time.perf_counter() - t_start
+                    print(
+                        f"  [opt {opt_step}/{total_opt_steps}] train_loss={avg_tr:.4f} "
+                        f"lr={scheduler.get_last_lr()[0]:.2e} elapsed={elapsed:.0f}s",
+                        flush=True,
+                    )
+
+                if (opt_step % eval_interval == 0) or (opt_step == total_opt_steps):
+                    vloss = compute_val_loss(model, val_items, pad_id, args.batch_size, device)
+                    val_history.append({"opt_step": opt_step, "val_loss": round(vloss, 5)})
+                    marker = ""
+                    if vloss < best_val:
+                        best_val = vloss
+                        best_step = opt_step
+                        best_peft_sd = {
+                            k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()
+                        }
+                        marker = " [NEW BEST]"
+                    print(f"  [val {opt_step}/{total_opt_steps}] val_loss={vloss:.4f}{marker}", flush=True)
+
+        # Restore best checkpoint & export LoRA + merged BF16
+        print(f"[train] Restoring best checkpoint from step={best_step} (val_loss={best_val:.4f})...", flush=True)
+        set_peft_model_state_dict(model, best_peft_sd)
+
+        lora_dir = args.out_dir / "lora_best"
+        lora_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(str(lora_dir))
+
+        merged = model.merge_and_unload()
+        merged_dir.mkdir(parents=True, exist_ok=True)
+        merged.save_pretrained(str(merged_dir), safe_serialization=True)
+        tok.save_pretrained(str(merged_dir))
+
+        peak_vram_gb = round(torch.cuda.max_memory_allocated(device) / (1024**3), 2)
+        metrics = {
+            "arch": args.arch,
+            "base_model": model_id,
+            "train_examples": len(train_items),
+            "train_by_lang": train_by_lang,
+            "val_examples": len(val_items),
+            "val_by_lang": val_by_lang,
+            "epochs": args.epochs,
+            "lr": lr,
+            "lora_r": args.rank,
+            "lora_alpha": args.alpha,
+            "total_opt_steps": total_opt_steps,
+            "best_step": best_step,
+            "init_val_loss": round(init_val, 5),
+            "best_val_loss": round(best_val, 5),
+            "val_history": val_history,
+            "peak_vram_gb": peak_vram_gb,
+            "elapsed_sec": round(time.perf_counter() - t_start, 1),
+        }
+        metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+        print(f"[train] Saved merged_bf16 -> {merged_dir} | peak_vram={peak_vram_gb} GB | {metrics['elapsed_sec']}s", flush=True)
+
+        del merged, model
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+if __name__ == "__main__":
+    main()

@@ -938,30 +938,12 @@ actor LlamaCPPRuntime {
         return Self.decodeUTF8(generatedBytes)
     }
     #endif
-}
-
-#if canImport(llama)
-private extension LlamaCPPRuntime {
-    static func decodeUTF8(_ bytes: [UInt8]) -> String {
-        guard !bytes.isEmpty else { return "" }
-        if let exact = String(bytes: bytes, encoding: .utf8) {
-            return exact
-        }
-        for trimCount in 1...min(3, bytes.count) {
-            if let partial = String(bytes: bytes.dropLast(trimCount), encoding: .utf8) {
-                return partial
-            }
-        }
-        return String(bytes: bytes.filter { $0 < 0x80 }, encoding: .utf8) ?? ""
-    }
-
-    static func formatPrompt(
-        model: LocalLLMModel,
-        modelPtr: OpaquePointer,
+    static func formatChatPrompt(
+        chatFormat: LocalLLMModel.ChatFormat,
         systemPrompt: String,
         userPrompt: String
-    ) -> String {
-        switch model.chatFormat {
+    ) -> String? {
+        switch chatFormat {
             case .exaone4:
                 if systemPrompt.isEmpty {
                     "[|user|]\n\(userPrompt)[|endofturn|]\n"
@@ -985,15 +967,56 @@ private extension LlamaCPPRuntime {
                         + "<\u{FF5C}hy_User\u{FF5C}>\(userPrompt)"
                         + "<\u{FF5C}hy_Assistant\u{FF5C}>"
                 }
+            case .qwen3:
+                if systemPrompt.isEmpty {
+                    "<|im_start|>user\n\(userPrompt)<|im_end|>\n"
+                        + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                } else {
+                    "<|im_start|>system\n\(systemPrompt)<|im_end|>\n"
+                        + "<|im_start|>user\n\(userPrompt)<|im_end|>\n"
+                        + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                }
             case .modelTemplate:
-                applyModelChatTemplate(
-                    modelPtr: modelPtr,
-                    systemPrompt: systemPrompt,
-                    userPrompt: userPrompt
-                ) ?? "<|im_start|>system\n\(systemPrompt)<|im_end|>\n"
-                    + "<|im_start|>user\n\(userPrompt)<|im_end|>\n"
-                    + "<|im_start|>assistant\n"
+                nil
         }
+    }
+}
+
+#if canImport(llama)
+private extension LlamaCPPRuntime {
+    static func decodeUTF8(_ bytes: [UInt8]) -> String {
+        guard !bytes.isEmpty else { return "" }
+        if let exact = String(bytes: bytes, encoding: .utf8) {
+            return exact
+        }
+        for trimCount in 1...min(3, bytes.count) {
+            if let partial = String(bytes: bytes.dropLast(trimCount), encoding: .utf8) {
+                return partial
+            }
+        }
+        return String(bytes: bytes.filter { $0 < 0x80 }, encoding: .utf8) ?? ""
+    }
+
+    static func formatPrompt(
+        model: LocalLLMModel,
+        modelPtr: OpaquePointer,
+        systemPrompt: String,
+        userPrompt: String
+    ) -> String {
+        if let formatted = formatChatPrompt(
+            chatFormat: model.chatFormat,
+            systemPrompt: systemPrompt,
+            userPrompt: userPrompt
+        ) {
+            return formatted
+        }
+        return applyModelChatTemplate(
+            modelPtr: modelPtr,
+            systemPrompt: systemPrompt,
+            userPrompt: userPrompt
+        ) ?? "<|im_start|>system\n\(systemPrompt)<|im_end|>\n"
+            + "<|im_start|>user\n\(userPrompt)<|im_end|>\n"
+            + "<|im_start|>assistant\n"
     }
 
     static func applyModelChatTemplate(

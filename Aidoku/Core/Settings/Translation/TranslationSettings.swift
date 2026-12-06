@@ -13,6 +13,7 @@ struct TranslationSettings: Sendable {
             enable,
             engine,
             localModel,
+            localModelServerURL,
             remoteURL,
             remoteModel,
             remoteAPIKey,
@@ -32,7 +33,8 @@ struct TranslationSettings: Sendable {
         return nil
     })
     let engine = SettingsKey<TranslationEngineMode>("Translation.engine", default: .automatic)
-    let localModel = SettingsKey<LocalLLMModel>("Translation.localModel", default: .exaone4_1_2B_Q4)
+    let localModel = SettingsKey<LocalLLMModel>("Translation.localModel", default: .qwen3_4B_Aidoku_v2_Q4)
+    let localModelServerURL = SettingsKey<String>("Translation.localModelServerURL", default: "http://192.168.50.77:11436")
     let remoteURL = SettingsKey<String>("Translation.remoteURL", default: "http://192.168.50.77:11434")
     let remoteModel = SettingsKey<String>("Translation.remoteModel", default: "glm-4.7-flash:latest")
     let remoteAPIKey = SettingsKey<String>("Translation.remoteAPIKey", default: "")

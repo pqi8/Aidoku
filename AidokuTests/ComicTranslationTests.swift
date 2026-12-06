@@ -1312,6 +1312,120 @@ private func makeTranslationTextPageImage(
         #expect(singlePrompt.contains("English"))
     }
 
+    @Test("Configures Qwen3 4B Aidoku v2 local model metadata, LAN URL resolution, and ChatML formatting")
+    func qwen3AidokuV2LocalModelIntegration() {
+        let qwen = LocalLLMModel.qwen3_4B_Aidoku_v2_Q4
+        #expect(LocalLLMModel.allCases.first == qwen)
+        #expect(qwen.chatFormat == .qwen3)
+        #expect(qwen.filename == "Qwen3-4B-Aidoku-v2-Q4_K_M.gguf")
+        #expect(qwen.engineId == "local-gguf-qwen3-4b-aidoku-v2-q4")
+
+        #expect(
+            LocalLLMModel.resolvedDownloadURL(
+                for: qwen,
+                serverBaseURL: " 192.168.50.77:11436/ "
+            ).absoluteString == "http://192.168.50.77:11436/Qwen3-4B-Aidoku-v2-Q4_K_M.gguf"
+        )
+        #expect(
+            LocalLLMModel.resolvedDownloadURL(
+                for: qwen,
+                serverBaseURL: "https://models.local:8443///"
+            ).absoluteString == "https://models.local:8443/Qwen3-4B-Aidoku-v2-Q4_K_M.gguf"
+        )
+        #expect(
+            LocalLLMModel.resolvedDownloadURL(
+                for: qwen,
+                serverBaseURL: "   "
+            ).absoluteString == "http://192.168.50.77:11436/Qwen3-4B-Aidoku-v2-Q4_K_M.gguf"
+        )
+        #expect(
+            LocalLLMModel.resolvedDownloadURL(
+                for: .exaone4_1_2B_Q4,
+                serverBaseURL: "http://10.0.0.5:9000"
+            ).host == "huggingface.co"
+        )
+
+        let formattedWithSystem = LlamaCPPRuntime.formatChatPrompt(
+            chatFormat: .qwen3,
+            systemPrompt: "SYS",
+            userPrompt: "USR"
+        )
+        #expect(
+            formattedWithSystem == "<|im_start|>system\nSYS<|im_end|>\n"
+                + "<|im_start|>user\nUSR<|im_end|>\n"
+                + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        )
+
+        let formattedWithoutSystem = LlamaCPPRuntime.formatChatPrompt(
+            chatFormat: .qwen3,
+            systemPrompt: "",
+            userPrompt: "USR"
+        )
+        #expect(
+            formattedWithoutSystem == "<|im_start|>user\nUSR<|im_end|>\n"
+                + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        )
+
+        let englishTarget = Locale.Language(identifier: "en")
+        let koInstructions = LlamaCPPTranslationEngine.buildInstructions(
+            sourceLanguage: .korean,
+            targetLanguage: englishTarget,
+            model: qwen
+        )
+        let esInstructions = LlamaCPPTranslationEngine.buildInstructions(
+            sourceLanguage: .spanish,
+            targetLanguage: englishTarget,
+            model: qwen
+        )
+        #expect(koInstructions.contains("Korean-to-English"))
+        #expect(esInstructions.contains("Spanish-to-English"))
+
+        let spanishBubbles = [
+            OCRTextBubble(
+                id: 0,
+                text: "¡No puede ser!",
+                normalizedRect: NormalizedRect(x: 0.1, y: 0.1, width: 0.3, height: 0.1),
+                backgroundColor: .white,
+                textColor: .black,
+                isArtworkBackdrop: false
+            ),
+            OCRTextBubble(
+                id: 1,
+                text: "Vámonos de aquí.",
+                normalizedRect: NormalizedRect(x: 0.1, y: 0.3, width: 0.3, height: 0.1),
+                backgroundColor: .white,
+                textColor: .black,
+                isArtworkBackdrop: false
+            )
+        ]
+        let esBatchPrompt = LlamaCPPTranslationEngine.buildBatchPrompt(
+            bubbles: spanishBubbles,
+            previousLines: ["Wait up!"],
+            sourceLanguage: .spanish,
+            targetLanguage: englishTarget,
+            chatFormat: qwen.chatFormat
+        )
+        #expect(esBatchPrompt.contains("Translate these 2 Spanish comic speech bubbles"))
+        #expect(esBatchPrompt.contains("1. ¡No puede ser!"))
+
+        let koSinglePrompt = LlamaCPPTranslationEngine.buildSinglePrompt(
+            bubble: OCRTextBubble(
+                id: 0,
+                text: "100점 만들어야 10억을 주니까.",
+                normalizedRect: NormalizedRect(x: 0.1, y: 0.1, width: 0.3, height: 0.1),
+                backgroundColor: .white,
+                textColor: .black,
+                isArtworkBackdrop: false
+            ),
+            previousLines: ["We need a perfect score."],
+            sourceLanguage: .korean,
+            targetLanguage: englishTarget,
+            chatFormat: qwen.chatFormat
+        )
+        #expect(koSinglePrompt.contains("Translate this Korean line into natural English."))
+        #expect(koSinglePrompt.contains("Previous translated lines for reference only"))
+    }
+
     @Test("ComicTranslationService propagates cross-page context, normalizes ALL-CAPS Spanish, and routes .localLLM")
     func crossPageContextAndLocalLLMRouting() async throws {
         let tempDir = FileManager.default.temporaryDirectory

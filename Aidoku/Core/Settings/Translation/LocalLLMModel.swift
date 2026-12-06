@@ -8,16 +8,51 @@
 import Foundation
 
 enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable {
+    case qwen3_4B_Aidoku_v2_Q4 = "qwen3-4b-aidoku-v2-q4"
     case exaone4_1_2B_Q4 = "exaone-4.0-1.2b-q4"
     case exaone4_1_2B_Q8 = "exaone-4.0-1.2b-q8"
     case exaone35_2_4B_Q4 = "exaone-3.5-2.4b-q4"
     case hyMT2_1_8B_Q4 = "hy-mt2-1.8b-q4"
 
     enum ChatFormat: Sendable {
+        case qwen3
         case exaone4
         case exaone35
         case hyMT2
         case modelTemplate
+    }
+
+    static let defaultLocalModelServerURL = "http://192.168.50.77:11436"
+
+    static func normalizedServerBaseURL(_ raw: String) -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasSuffix("/") {
+            cleaned.removeLast()
+        }
+        guard !cleaned.isEmpty else {
+            return defaultLocalModelServerURL
+        }
+        if !cleaned.contains("://") {
+            cleaned = "http://\(cleaned)"
+        }
+        return cleaned
+    }
+
+    static func resolvedDownloadURL(for model: LocalLLMModel, serverBaseURL: String) -> URL {
+        switch model {
+            case .qwen3_4B_Aidoku_v2_Q4:
+                let base = normalizedServerBaseURL(serverBaseURL)
+                return URL(string: "\(base)/\(model.filename)")
+                    ?? URL(string: "\(defaultLocalModelServerURL)/\(model.filename)")!
+            case .exaone4_1_2B_Q4:
+                return URL(string: "https://huggingface.co/LGAI-EXAONE/EXAONE-4.0-1.2B-GGUF/resolve/main/EXAONE-4.0-1.2B-Q4_K_M.gguf")!
+            case .exaone4_1_2B_Q8:
+                return URL(string: "https://huggingface.co/LGAI-EXAONE/EXAONE-4.0-1.2B-GGUF/resolve/main/EXAONE-4.0-1.2B-Q8_0.gguf")!
+            case .exaone35_2_4B_Q4:
+                return URL(string: "https://huggingface.co/LGAI-EXAONE/EXAONE-3.5-2.4B-Instruct-GGUF/resolve/main/EXAONE-3.5-2.4B-Instruct-Q4_K_M.gguf")!
+            case .hyMT2_1_8B_Q4:
+                return URL(string: "https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/main/Hy-MT2-1.8B-Q4_K_M.gguf")!
+        }
     }
 
     var id: String { rawValue }
@@ -26,6 +61,7 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var displayName: String {
         switch self {
+            case .qwen3_4B_Aidoku_v2_Q4: "Qwen3 4B Aidoku v2 (Q4)"
             case .exaone4_1_2B_Q4: "EXAONE 4.0 1.2B (Q4)"
             case .exaone4_1_2B_Q8: "EXAONE 4.0 1.2B (Q8)"
             case .exaone35_2_4B_Q4: "EXAONE 3.5 2.4B (Q4)"
@@ -35,6 +71,7 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var subtitle: String {
         switch self {
+            case .qwen3_4B_Aidoku_v2_Q4: "Fine-tuned KO/ES manhwa · ~2.50 GB · Best on-device"
             case .exaone4_1_2B_Q4: "Korean, Spanish · ~812 MB · Fastest"
             case .exaone4_1_2B_Q8: "Korean, Spanish · ~1.36 GB · Higher precision"
             case .exaone35_2_4B_Q4: "Korean manhwa specialist · ~1.64 GB"
@@ -44,6 +81,7 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var filename: String {
         switch self {
+            case .qwen3_4B_Aidoku_v2_Q4: "Qwen3-4B-Aidoku-v2-Q4_K_M.gguf"
             case .exaone4_1_2B_Q4: "EXAONE-4.0-1.2B-Q4_K_M.gguf"
             case .exaone4_1_2B_Q8: "EXAONE-4.0-1.2B-Q8_0.gguf"
             case .exaone35_2_4B_Q4: "EXAONE-3.5-2.4B-Instruct-Q4_K_M.gguf"
@@ -52,20 +90,12 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
     }
 
     var downloadURL: URL {
-        switch self {
-            case .exaone4_1_2B_Q4:
-                URL(string: "https://huggingface.co/LGAI-EXAONE/EXAONE-4.0-1.2B-GGUF/resolve/main/EXAONE-4.0-1.2B-Q4_K_M.gguf")!
-            case .exaone4_1_2B_Q8:
-                URL(string: "https://huggingface.co/LGAI-EXAONE/EXAONE-4.0-1.2B-GGUF/resolve/main/EXAONE-4.0-1.2B-Q8_0.gguf")!
-            case .exaone35_2_4B_Q4:
-                URL(string: "https://huggingface.co/LGAI-EXAONE/EXAONE-3.5-2.4B-Instruct-GGUF/resolve/main/EXAONE-3.5-2.4B-Instruct-Q4_K_M.gguf")!
-            case .hyMT2_1_8B_Q4:
-                URL(string: "https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/main/Hy-MT2-1.8B-Q4_K_M.gguf")!
-        }
+        Self.resolvedDownloadURL(for: self, serverBaseURL: AppSettings.translation.localModelServerURL.get())
     }
 
     var approximateBytes: Int64 {
         switch self {
+            case .qwen3_4B_Aidoku_v2_Q4: 2_497_280_448
             case .exaone4_1_2B_Q4: 812_400_000
             case .exaone4_1_2B_Q8: 1_363_900_000
             case .exaone35_2_4B_Q4: 1_644_900_000
@@ -75,6 +105,7 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var chatFormat: ChatFormat {
         switch self {
+            case .qwen3_4B_Aidoku_v2_Q4: .qwen3
             case .exaone4_1_2B_Q4, .exaone4_1_2B_Q8: .exaone4
             case .exaone35_2_4B_Q4: .exaone35
             case .hyMT2_1_8B_Q4: .hyMT2

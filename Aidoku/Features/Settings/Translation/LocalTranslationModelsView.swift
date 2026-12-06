@@ -64,6 +64,7 @@ struct LocalTranslationModelNavigationRow: View {
 struct LocalTranslationModelsSection: View {
     @ObservedObject private var localModelManager = LlamaCPPModelManager.shared
     @State private var selectedLocalModel = AppSettings.translation.localModel.get()
+    @State private var customServerURL = AppSettings.translation.localModelServerURL.get()
     @State private var modelPendingDeletion: LocalLLMModel?
     @State private var showDeleteAllConfirmation = false
 
@@ -101,6 +102,25 @@ struct LocalTranslationModelsSection: View {
                     }
             }
 
+            HStack(spacing: 12) {
+                Text(NSLocalizedString("TRANSLATION_LOCAL_MODEL_SERVER_URL"))
+                Spacer()
+                TextField(LocalLLMModel.defaultLocalModelServerURL, text: $customServerURL)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .multilineTextAlignment(.trailing)
+                    .foregroundStyle(.secondary)
+                    .onSubmit {
+                        commitServerURL()
+                    }
+            }
+            .onChange(of: customServerURL) { newValue in
+                AppSettings.translation.localModelServerURL.set(
+                    newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+            }
+
             if !localModelManager.downloadedModels.isEmpty {
                 Button(role: .destructive) {
                     showDeleteAllConfirmation = true
@@ -131,6 +151,7 @@ struct LocalTranslationModelsSection: View {
                 .receive(on: DispatchQueue.main)
         ) { _ in
             selectedLocalModel = AppSettings.translation.localModel.get()
+            customServerURL = AppSettings.translation.localModelServerURL.get()
         }
         .onReceive(
             NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
@@ -277,6 +298,13 @@ struct LocalTranslationModelsSection: View {
         let downloaded = ByteCountFormatter.string(fromByteCount: downloadedBytes, countStyle: .file)
         let total = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
         return "\(downloaded) / \(total)"
+    }
+
+    private func commitServerURL() {
+        let normalized = LocalLLMModel.normalizedServerBaseURL(customServerURL)
+        customServerURL = normalized
+        AppSettings.translation.localModelServerURL.set(normalized)
+        NotificationCenter.default.post(name: .translationSettingsChanged, object: nil)
     }
 
     private func selectLocalModel(_ model: LocalLLMModel) {
