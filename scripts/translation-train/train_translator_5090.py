@@ -259,7 +259,10 @@ def main() -> None:
     ap.add_argument("--max-val-rows", type=int, default=300)
     ap.add_argument("--eval-every-frac", type=float, default=0.5)
     ap.add_argument("--max-steps", type=int, default=0)
-    ap.add_argument("--grad-ckpt", action="store_true")
+    ap.add_argument("--no-grad-ckpt", action="store_true", help="Disable gradient checkpointing (only safe for <2B models).")
+    ap.add_argument("--grad-ckpt", action="store_true", help="Deprecated no-op: gradient checkpointing is now enabled unconditionally.")
+    ap.add_argument("--save-every-steps", type=int, default=200, help="Periodic disk checkpoint interval (optimizer steps).")
+    ap.add_argument("--skip-merge", action="store_true", help="Skip merged_bf16 export (useful for quick pilots).")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
@@ -314,12 +317,8 @@ def main() -> None:
                 use_kernels=False,
                 low_cpu_mem_usage=True,
             )
-        hidden_size = int(
-            getattr(model.config, "hidden_size", 0)
-            or getattr(getattr(model.config, "text_config", None), "hidden_size", 0)
-            or 0
-        )
-        use_ckpt = args.grad_ckpt or is_qwen35 or hidden_size >= 3072
+        # Unconditional gradient checkpointing (prevents Windows WDDM VRAM spill on 4B+ models)
+        use_ckpt = not args.no_grad_ckpt
         model.config.use_cache = False
         if hasattr(model.config, "text_config") and model.config.text_config is not None:
             model.config.text_config.use_cache = False
@@ -371,6 +370,9 @@ def main() -> None:
 
         best_val = init_val
         best_step = 0
+        lora_dir = args.out_dir / "lora_best"
+        lora_dir.mkdir(parents=True, exist_ok=True)
+        latest_ckpt_dir = args.out_dir / "ckpt_latest"
         best_peft_sd: dict[str, Any] = {
             k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()
         }
@@ -415,7 +417,7 @@ def main() -> None:
                 opt_step += 1
                 window_steps += 1
 
-                if opt_step % 20 == 0 or opt_step == total_opt_steps:
+                if opt_step % 20 == 0 or opt_step == total_opt_steps or (args.max_steps > 0 and opt_step % 2 == 0):
                     avg_tr = running_loss / max(1, loss_cnt)
                     running_loss = 0.0
                     loss_cnt = 0
@@ -424,11 +426,17 @@ def main() -> None:
                     t_window = now
                     window_steps = 0
                     elapsed = now - t_start
+                    vram_gb = torch.cuda.max_memory_allocated(device) / (1024**3)
                     print(
                         f"  [opt {opt_step}/{total_opt_steps}] train_loss={avg_tr:.4f} "
-                        f"lr={scheduler.get_last_lr()[0]:.2e} {sec_per_step:.2f}s/step elapsed={elapsed:.0f}s",
+                        f"lr={scheduler.get_last_lr()[0]:.2e} {sec_per_step:.2f}s/step "
+                        f"peak_vram={vram_gb:.2f}GB elapsed={elapsed:.0f}s",
                         flush=True,
                     )
+
+                if args.save_every_steps > 0 and opt_step % args.save_every_steps == 0:
+                    latest_ckpt_dir.mkdir(parents=True, exist_ok=True)
+                    model.save_pretrained(str(latest_ckpt_dir))
 
                 if (opt_step % eval_interval == 0) or (opt_step == total_opt_steps):
                     vloss = compute_val_loss(model, val_items, pad_id, eval_bs, device)
@@ -440,8 +448,10 @@ def main() -> None:
                         best_peft_sd = {
                             k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()
                         }
-                        marker = " [NEW BEST]"
-                    print(f"  [val {opt_step}/{total_opt_steps}] val_loss={vloss:.4f}{marker}", flush=True)
+                        model.save_pretrained(str(lora_dir))
+                        marker = " [NEW BEST -> DISK]"
+                    vram_gb = torch.cuda.max_memory_allocated(device) / (1024**3)
+                    print(f"  [val {opt_step}/{total_opt_steps}] val_loss={vloss:.4f} peak_vram={vram_gb:.2f}GB{marker}", flush=True)
 
         # Restore best checkpoint & export LoRA + merged BF16
         print(f"[train] Restoring best checkpoint from step={best_step} (val_loss={best_val:.4f})...", flush=True)
@@ -450,20 +460,20 @@ def main() -> None:
         gc.collect()
         torch.cuda.empty_cache()
 
-        lora_dir = args.out_dir / "lora_best"
-        lora_dir.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(str(lora_dir))
 
-        merged = model.merge_and_unload()
-        merged_dir.mkdir(parents=True, exist_ok=True)
-        merged.save_pretrained(str(merged_dir), safe_serialization=True, max_shard_size="5GB")
-        tok.save_pretrained(str(merged_dir))
-        src_dir = Path(model_id)
-        if src_dir.is_dir():
-            for extra_name in ("chat_template.jinja", "processor_config.json"):
-                extra_src = src_dir / extra_name
-                if extra_src.exists():
-                    shutil.copy2(extra_src, merged_dir / extra_name)
+        if not args.skip_merge:
+            merged = model.merge_and_unload()
+            merged_dir.mkdir(parents=True, exist_ok=True)
+            merged.save_pretrained(str(merged_dir), safe_serialization=True, max_shard_size="5GB")
+            tok.save_pretrained(str(merged_dir))
+            src_dir = Path(model_id)
+            if src_dir.is_dir():
+                for extra_name in ("chat_template.jinja", "processor_config.json"):
+                    extra_src = src_dir / extra_name
+                    if extra_src.exists():
+                        shutil.copy2(extra_src, merged_dir / extra_name)
+            del merged
 
         peak_vram_gb = round(torch.cuda.max_memory_allocated(device) / (1024**3), 2)
         peak_ram_gb = get_peak_rss_gb()
@@ -494,7 +504,7 @@ def main() -> None:
             flush=True,
         )
 
-        del merged, model
+        del model
         gc.collect()
         torch.cuda.empty_cache()
 

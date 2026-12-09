@@ -8,6 +8,7 @@
 import Foundation
 
 enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable {
+    case qwen35_4B_Aidoku_v4_Q4 = "qwen35-4b-aidoku-v4-q4"
     case qwen35_4B_Aidoku_v3_Q4 = "qwen35-4b-aidoku-v3-q4"
     case qwen3_4B_Aidoku_v2_Q4 = "qwen3-4b-aidoku-v2-q4"
     case exaone4_1_2B_Q4 = "exaone-4.0-1.2b-q4"
@@ -41,7 +42,7 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     static func resolvedDownloadURL(for model: LocalLLMModel, serverBaseURL: String) -> URL {
         switch model {
-            case .qwen35_4B_Aidoku_v3_Q4, .qwen3_4B_Aidoku_v2_Q4:
+            case .qwen35_4B_Aidoku_v4_Q4, .qwen35_4B_Aidoku_v3_Q4, .qwen3_4B_Aidoku_v2_Q4:
                 let base = normalizedServerBaseURL(serverBaseURL)
                 return URL(string: "\(base)/\(model.filename)")
                     ?? URL(string: "\(defaultLocalModelServerURL)/\(model.filename)")!
@@ -62,6 +63,7 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var displayName: String {
         switch self {
+            case .qwen35_4B_Aidoku_v4_Q4: "Qwen3.5 4B Aidoku v4 (Q4)"
             case .qwen35_4B_Aidoku_v3_Q4: "Qwen3.5 4B Aidoku v3 (Q4)"
             case .qwen3_4B_Aidoku_v2_Q4: "Qwen3 4B Aidoku v2 (Q4)"
             case .exaone4_1_2B_Q4: "EXAONE 4.0 1.2B (Q4)"
@@ -73,7 +75,8 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var subtitle: String {
         switch self {
-            case .qwen35_4B_Aidoku_v3_Q4: "Fine-tuned Qwen3.5 KO/ES manhwa · ~2.74 GB · Best on-device"
+            case .qwen35_4B_Aidoku_v4_Q4: "Fine-tuned Qwen3.5 KO/ES manhwa (SFT+DPO) · ~2.74 GB · Best on-device"
+            case .qwen35_4B_Aidoku_v3_Q4: "Fine-tuned Qwen3.5 KO/ES manhwa · ~2.74 GB · Previous v3"
             case .qwen3_4B_Aidoku_v2_Q4: "Fine-tuned Qwen3 KO/ES manhwa · ~2.50 GB · Previous v2"
             case .exaone4_1_2B_Q4: "Korean, Spanish · ~812 MB · Fastest"
             case .exaone4_1_2B_Q8: "Korean, Spanish · ~1.36 GB · Higher precision"
@@ -84,6 +87,7 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var filename: String {
         switch self {
+            case .qwen35_4B_Aidoku_v4_Q4: "Qwen3.5-4B-Aidoku-v4-Q4_K_M.gguf"
             case .qwen35_4B_Aidoku_v3_Q4: "Qwen3.5-4B-Aidoku-v3-Q4_K_M.gguf"
             case .qwen3_4B_Aidoku_v2_Q4: "Qwen3-4B-Aidoku-v2-Q4_K_M.gguf"
             case .exaone4_1_2B_Q4: "EXAONE-4.0-1.2B-Q4_K_M.gguf"
@@ -99,6 +103,7 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var approximateBytes: Int64 {
         switch self {
+            case .qwen35_4B_Aidoku_v4_Q4: 2_741_241_664
             case .qwen35_4B_Aidoku_v3_Q4: 2_741_241_664
             case .qwen3_4B_Aidoku_v2_Q4: 2_497_280_448
             case .exaone4_1_2B_Q4: 812_400_000
@@ -110,7 +115,7 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var chatFormat: ChatFormat {
         switch self {
-            case .qwen35_4B_Aidoku_v3_Q4, .qwen3_4B_Aidoku_v2_Q4: .qwen3
+            case .qwen35_4B_Aidoku_v4_Q4, .qwen35_4B_Aidoku_v3_Q4, .qwen3_4B_Aidoku_v2_Q4: .qwen3
             case .exaone4_1_2B_Q4, .exaone4_1_2B_Q8: .exaone4
             case .exaone35_2_4B_Q4: .exaone35
             case .hyMT2_1_8B_Q4: .hyMT2

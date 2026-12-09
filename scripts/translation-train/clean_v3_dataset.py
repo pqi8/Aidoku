@@ -41,7 +41,11 @@ MOAN_SFX_RE = re.compile(
 )
 BAD_SRC_SYM_RE = re.compile(r"[®©™■□◆◇★☆]")
 CJK_OR_HANGUL_RE = re.compile(r"[\uAC00-\uD7A3\u1100-\u11FF\u3130-\u318F\u3040-\u30FF\u4E00-\u9FFF]")
-KO_WATERMARK_RE = re.compile(r"(구글\s*검색|뉴토끼|블랙툰|툰코|마나토끼|가장\s*빠른\s*웹툰)")
+KO_WATERMARK_RE = re.compile(
+    r"(구글\s*검색|뉴토끼|블랙툰|툰코|마나토끼|가장\s*빠른\s*웹툰|뉴엑스|뉴역스|뉴액|"
+    r"최신화\s*업데이트|지금\s*바로\s*여기서\s*읽어보세요|wxtoor|thanks\s+for\s+visiting\s+and\s+reading)",
+    re.I,
+)
 ES_WATERMARK_RE = re.compile(
     r"(templescan\w*|yugenmangas|olympusscan\w*|falco\s*scan|lust\s+uchuujin|"
     r"lectormanga|manhwaweb|le[eé]\s+antes\s+en|este\s+c[oó]mic\s+se\s+lee|"
@@ -418,19 +422,21 @@ def clean_pair_list(
     concurrency: int,
     label: str,
     checkpoint_path: Path | None = None,
+    seed_checkpoint_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     done_by_key: dict[tuple[str, int, str, int], dict[str, Any]] = {}
-    if checkpoint_path and checkpoint_path.exists():
-        with checkpoint_path.open("r", encoding="utf-8") as f:
-            for line in f:
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    rec = json.loads(s)
-                    done_by_key[pair_key(rec)] = rec
-                except Exception:
-                    continue
+    for ck_path in (seed_checkpoint_path, checkpoint_path):
+        if ck_path and ck_path.exists():
+            with ck_path.open("r", encoding="utf-8") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                        done_by_key[pair_key(rec)] = rec
+                    except Exception:
+                        continue
 
     target_keys = {pair_key(r) for r in pairs}
     todo = [r for r in pairs if pair_key(r) not in done_by_key]
@@ -608,13 +614,16 @@ def select_round_robin_chapters(
 
 
 def run_train_mode(args: argparse.Namespace) -> None:
-    out_path = args.out_dir / "train_v3_pairs.jsonl"
-    sel_path = args.out_dir / "train_v3_selection.json"
+    out_path = args.out_dir / args.out_pairs_name
+    sel_path = args.out_dir / args.selection_name
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     aud_rows = load_audited_pairs(args.audited_jsonl)
     val_s = set(json.loads(args.val_series_json.read_text(encoding="utf-8")))
     blind_s = set(json.loads(args.blind_series_json.read_text(encoding="utf-8")))
+    extra_excl_s: set[str] = set()
+    if args.exclude_series_json and args.exclude_series_json.exists():
+        extra_excl_s = set(json.loads(args.exclude_series_json.read_text(encoding="utf-8")))
     assert val_s.isdisjoint(blind_s), "val_series and blind_series overlap!"
 
     buckets: dict[tuple[str, str], dict[str, dict[int, list[dict[str, Any]]]]] = {
@@ -625,7 +634,7 @@ def run_train_mode(args: argparse.Namespace) -> None:
     }
     for r in aud_rows:
         slug = r["slug"]
-        if slug in val_s or slug in blind_s:
+        if slug in val_s or slug in blind_s or slug in extra_excl_s:
             continue
         if not prefilter_q5_pair(r):
             continue
@@ -651,11 +660,13 @@ def run_train_mode(args: argparse.Namespace) -> None:
     selected_slugs = {r["slug"] for r in selected}
     assert selected_slugs.isdisjoint(val_s), "Leakage with val_series!"
     assert selected_slugs.isdisjoint(blind_s), "Leakage with blind_series!"
+    assert selected_slugs.isdisjoint(extra_excl_s), "Leakage with exclude_series!"
 
     sel_manifest = {
         "total_selected": len(selected),
         "by_lang": dict(Counter(r.get("src_lang") or "ko" for r in selected)),
         "buckets": sel_summary,
+        "excluded_extra_series": sorted(extra_excl_s),
     }
     sel_path.write_text(json.dumps(sel_manifest, indent=2), encoding="utf-8")
     print(f"[train] Selection written -> {sel_path}\n{json.dumps(sel_manifest, indent=2)}", flush=True)
@@ -668,6 +679,7 @@ def run_train_mode(args: argparse.Namespace) -> None:
         concurrency=args.concurrency,
         label="train",
         checkpoint_path=out_path,
+        seed_checkpoint_path=args.seed_checkpoint,
     )
     tmp_path = out_path.with_suffix(".jsonl.tmp")
     with tmp_path.open("w", encoding="utf-8") as f:
@@ -695,6 +707,10 @@ def main() -> None:
     ap.add_argument("--wt-es-limit", type=int, default=0)
     ap.add_argument("--toontop-ko-limit", type=int, default=8000)
     ap.add_argument("--toontop-es-limit", type=int, default=6000)
+    ap.add_argument("--exclude-series-json", type=Path, default=None)
+    ap.add_argument("--seed-checkpoint", type=Path, default=None)
+    ap.add_argument("--out-pairs-name", default="train_v3_pairs.jsonl")
+    ap.add_argument("--selection-name", default="train_v3_selection.json")
     args = ap.parse_args()
 
     args.out_dir = args.out_dir or (args.work_dir / "datasets/v3")

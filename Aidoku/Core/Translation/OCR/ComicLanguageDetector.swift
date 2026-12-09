@@ -44,17 +44,35 @@ enum ComicLanguageDetector {
         options: [.caseInsensitive]
     )
     private static let pirateWatermarkRegex = try? NSRegularExpression(
-        pattern: #"(?:뉴엑스툰|뉴엑스톤|뉴엑스분|뉴엑스|엑스톤|뉴욕스토|뉴토끼|마나토끼|블랙툰|툰코|호두코믹스|구글\s*검색|가장\s*빠른\s*웹툰|무료\s*웹툰|웹툰\s*미리보기|야툰|늑대닷컴|newxtoon\d*|newtoki\d*|manatoki\d*|blacktoon\d*|toonkor\d*|toontop|toonily|manhwa18|manhwaweb|templescan\w*|yugenmangas|olympusscan\w*|lectormanga|falco\s*scan|lust\s+uchuujin)"#,
+        pattern: #"(?:뉴엑스툰|뉴엑스톤|뉴엑스분|뉴엑스|뉴역스|뉴액|엑스톤|뉴욕스토|뉴토끼|마나토끼|블랙툰|툰코|호두코믹스|구글\s*검색|가장\s*빠른\s*웹툰|무료\s*웹툰|웹툰\s*미리보기|최신화\s*업데이트[!?.]*|지금\s*바로\s*여기서\s*읽어보세요[!?.]*|야툰|늑대닷컴|newxtoon\d*|wxtoor\w*|newtoki\d*|manatoki\d*|blacktoon\d*|toonkor\d*|toontop|toonily|manhwa18|manhwaweb|templescan\w*|yugenmangas|olympusscan\w*|lectormanga|falco\s*scan|lust\s+uchuujin|thanks\s+for\s+visiting\s+and\s+reading|manga\s*[-–—]\s*manhua\s*[-–—]\s*manhwa)"#,
         options: [.caseInsensitive]
     )
     private static let standaloneWatermarkLogoRegex = try? NSRegularExpression(
-        pattern: #"^\W*(?:(?:i?toon|toan|noo\.?|noc)|(?:i?toon|toan|noo\.?|noc)\s*[(\[]?\s*(?:뉴엑스[툰톤분]?|뉴욕스토|뉴토끼|블랙툰)[)\]]?)\W*$"#,
+        pattern: #"^\W*(?:(?:i?toon|toan|noo\.?|noc|pru)|(?:i?toon|toan|noo\.?|noc|pru)\s*[(\[《]?\s*(?:뉴엑스[툰톤분]?|뉴역스|뉴액|뉴욕스토|뉴토끼|블랙툰)[)\]》]?)\W*$"#,
         options: [.caseInsensitive]
     )
     private static let inlineWatermarkRegex = try? NSRegularExpression(
-        pattern: #"(?:(?:i?toon|toan|noo\.?|noc)\s*)?[(\[]?(?:뉴엑스[툰톤분]?|뉴엑스|엑스톤|뉴욕스토|뉴토끼|마나토끼|블랙툰|툰코|호두코믹스|newxtoon\d*(?:\.[a-z]+)?|newtoki\d*(?:\.[a-z]+)?|manatoki\d*(?:\.[a-z]+)?|blacktoon\d*(?:\.[a-z]+)?)[)\]]?"#,
+        pattern: #"(?:(?:i?toon|toan|noo\.?|noc|pru)\s*)?[(\[《]?(?:뉴엑스[툰톤분]?|뉴엑스|뉴역스|뉴액|엑스톤|뉴욕스토|뉴토끼|마나토끼|블랙툰|툰코|호두코믹스|최신화\s*업데이트[!?.]*|지금\s*바로\s*여기서\s*읽어보세요[!?.]*|newxtoon\d*(?:\.[a-z]+)?|wxtoor\w*|newtoki\d*(?:\.[a-z]+)?|manatoki\d*(?:\.[a-z]+)?|blacktoon\d*(?:\.[a-z]+)?|thanks\s+for\s+visiting\s+and\s+reading|manga\s*[-–—]\s*manhua\s*[-–—]\s*manhwa)[)\]》]?"#,
         options: [.caseInsensitive]
     )
+    private static let leadingSymbolNoiseBeforeHangulRegex = try? NSRegularExpression(
+        pattern: #"^[&@#%^*][A-Za-z0-9]{1,6}\s+(?=[\uAC00-\uD7A3])"#
+    )
+    private static let digitGluedHangulFragmentRegex = try? NSRegularExpression(
+        pattern: #"^\d[-\s]?([\uAC00-\uD7A3]{1,2})$"#
+    )
+    private static let hangulSymbolNoiseRegex = try? NSRegularExpression(
+        pattern: #"^(?:[\uAC00-\uD7A3]{1,2}[&@#%^*]+|[&@#%^*]+[\uAC00-\uD7A3]{1,2})$"#
+    )
+    private static let artworkHangulTrailingLatinNoiseRegex = try? NSRegularExpression(
+        pattern: #"^[\uAC00-\uD7A3]{1,2}[A-Za-z]$"#
+    )
+    private static let validKoreanCounters: Set<Character> = Set("층시분초일월년번개명원화권살회차호등배쪽장잔병달주")
+    private static let artworkSpanishSingleWords: Set<String> = [
+        "sí", "si", "no", "qué", "que", "basta", "espera", "cállate", "vamos",
+        "perdón", "mierda", "joder", "dios", "ay", "oye", "mira", "para",
+        "hola", "adiós", "gracias", "claro", "genial", "exacto", "cuidado"
+    ]
     private static let ocrSlRegex = try? NSRegularExpression(
         pattern: #"(?<![A-Za-zÀ-ÿ])S[lL](?=[.,!?…~\s]|$)"#
     )
@@ -97,8 +115,16 @@ enum ComicLanguageDetector {
 
     /// Strips known pirate watermarks merged inline with dialogue while collapsing extra spaces.
     static func stripInlineWatermarks(_ text: String) -> String {
-        let cleaned = replacingMatches(of: inlineWatermarkRegex, in: text, with: " ")
-        return cleaned.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        var cleaned = replacingMatches(of: inlineWatermarkRegex, in: text, with: " ")
+        cleaned = replacingMatches(of: leadingSymbolNoiseBeforeHangulRegex, in: cleaned, with: "")
+        cleaned = cleaned.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if cleaned != text {
+            while let first = cleaned.first, first == "!" || first == "?" || first == "." || first == "·" {
+                cleaned.removeFirst()
+                cleaned = cleaned.trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return cleaned
     }
 
     /// Returns `true` when `text` is a standalone pirate watermark logo or pure watermark banner.
@@ -130,16 +156,27 @@ enum ComicLanguageDetector {
 
     /// Returns `true` when an artwork-backdrop bubble on a Spanish page looks like non-dialogue English/sign/shirt noise.
     static func shouldSkipArtworkBackdropBubble(_ text: String, language: ComicSourceLanguage) -> Bool {
-        guard language == .spanish else { return false }
-        if containsSpanishDiacritics(text) {
-            return false
+        if language == .korean {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return matchesRegex(artworkHangulTrailingLatinNoiseRegex, in: trimmed)
         }
+        guard language == .spanish else { return false }
 
         let alphabeticWords = text.split(whereSeparator: \.isWhitespace).filter { token in
             token.unicodeScalars.contains(where: CharacterSet.letters.contains)
         }
         if alphabeticWords.count <= 1 {
-            return true
+            if text.contains("¡") || text.contains("¿") {
+                return false
+            }
+            let word = String(alphabeticWords.first ?? "")
+                .trimmingCharacters(in: .punctuationCharacters)
+                .lowercased(with: Locale(identifier: "es"))
+            return !artworkSpanishSingleWords.contains(word)
+        }
+
+        if containsSpanishDiacritics(text) {
+            return false
         }
 
         let scores = bestSpanishEnglishScores(for: text, hasSpanishHint: false)
@@ -161,7 +198,72 @@ enum ComicLanguageDetector {
             return true
         }
 
-        return looksLikeURLOrDomain(trimmed)
+        if looksLikeURLOrDomain(trimmed) {
+            return true
+        }
+
+        var hasModernHangulSyllable = false
+        var hasModernHangulJamo = false
+        var hasArchaicHangulJamo = false
+        var kanaCount = 0
+        var cjkCount = 0
+        var latinCount = 0
+
+        for scalar in trimmed.unicodeScalars {
+            if (0xAC00...0xD7A3).contains(scalar.value) {
+                hasModernHangulSyllable = true
+            } else if (0x1100...0x11FF).contains(scalar.value) || (0x3131...0x3163).contains(scalar.value) {
+                hasModernHangulJamo = true
+            } else if (0x3165...0x318E).contains(scalar.value) {
+                hasArchaicHangulJamo = true
+            } else if isKanaScalar(scalar) {
+                kanaCount += 1
+            } else if isCJKIdeographScalar(scalar) {
+                cjkCount += 1
+            } else if isLatinLetterScalar(scalar) {
+                latinCount += 1
+            }
+        }
+
+        // Pure archaic Hangul Jamo hallucinations (e.g. "ㅾㅶ") with no modern Hangul.
+        if hasArchaicHangulJamo && !hasModernHangulSyllable && !hasModernHangulJamo && kanaCount == 0 && cjkCount == 0 && latinCount == 0 {
+            return true
+        }
+
+        // Single stray ASCII/Latin letter wrapped in punctuation (e.g. "-u.").
+        if !hasModernHangulSyllable && !hasModernHangulJamo && !hasArchaicHangulJamo && kanaCount == 0 && cjkCount == 0 && latinCount == 1 {
+            return true
+        }
+
+        // Lone Katakana stroke/slash fragment (e.g. "ノ", "ス/") without Japanese sentence punctuation.
+        if !hasModernHangulSyllable && cjkCount == 0 && latinCount == 0 && kanaCount == 1 {
+            let hasJapaneseSentenceMark = trimmed.contains { "。？！…?!.".contains($0) }
+            let hasKatakanaOnly = trimmed.unicodeScalars.contains { (0x30A0...0x30FF).contains($0.value) || (0xFF66...0xFF9F).contains($0.value) }
+            if hasKatakanaOnly && !hasJapaneseSentenceMark {
+                return true
+            }
+        }
+
+        // Short Hangul fragments glued directly to symbol noise (e.g. "큠&").
+        if matchesRegex(hangulSymbolNoiseRegex, in: trimmed) {
+            return true
+        }
+
+        // Leading single digit glued to 1-2 Hangul syllables that are not a Korean counter/unit (e.g. "4임", "4잉", "1-함을").
+        if let digitGluedHangulFragmentRegex {
+            let nsString = trimmed as NSString
+            let range = NSRange(location: 0, length: nsString.length)
+            if let match = digitGluedHangulFragmentRegex.firstMatch(in: trimmed, range: range),
+               match.range(at: 1).location != NSNotFound
+            {
+                let hangulPart = nsString.substring(with: match.range(at: 1))
+                if let firstChar = hangulPart.first, !validKoreanCounters.contains(firstChar) {
+                    return true
+                }
+            }
+        }
+
+        return false
     }
 
     /// Returns `true` when non-noise Latin bubbles appear to be Spanish rather than English or indeterminate text.
@@ -225,10 +327,15 @@ enum ComicLanguageDetector {
         let analyzed = bubbles.enumerated().compactMap { index, text -> AnalyzedBubble? in
             guard !isNoiseOrNonTranslatable(text) else { return nil }
             let entry = analyzeBubble(index: index, text: text)
-            if artworkBackdropIndices.contains(index),
-               entry.category == .latin,
-               shouldSkipArtworkBackdropBubble(entry.text, language: .spanish) {
-                return nil
+            if artworkBackdropIndices.contains(index) {
+                if entry.category == .latin,
+                   shouldSkipArtworkBackdropBubble(entry.text, language: .spanish) {
+                    return nil
+                }
+                if entry.category == .hangul,
+                   shouldSkipArtworkBackdropBubble(entry.text, language: .korean) {
+                    return nil
+                }
             }
             return entry
         }

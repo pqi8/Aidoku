@@ -187,6 +187,61 @@ import UIKit
         )
     }
 
+    @Test("Filters live OCR watermarks, archaic Jamo, and stray fragments while preserving valid dialogue")
+    func filtersLiveOCRArtifactsWithoutDroppingDialogue() {
+        // Pirate banners & OCR typos of Newxtoon / scanlation footers
+        #expect(ComicLanguageDetector.isPirateWatermark("최신화 업데이트!"))
+        #expect(ComicLanguageDetector.isPirateWatermark("지금 바로 여기서 읽어보세요!"))
+        #expect(ComicLanguageDetector.isPirateWatermark("《뉴역스]"))
+        #expect(ComicLanguageDetector.isPirateWatermark("PRU 뉴액"))
+        #expect(ComicLanguageDetector.isPirateWatermark("THANKS FOR VISITING AND READING"))
+        #expect(ComicLanguageDetector.isPirateWatermark("MANGA - MANHUA - MANHWA"))
+
+        // Inline banner/prefix stripping preserves real dialogue
+        #expect(
+            ComicLanguageDetector.stripInlineWatermarks(
+                "최신화 업데이트! 지금 바로 여기서 읽어보세요! 이걸로 뭐 wxtoor 하려고….?!"
+            ) == "이걸로 뭐 하려고….?!"
+        )
+        #expect(
+            ComicLanguageDetector.stripInlineWatermarks(
+                "다음 화에 계속 THANKS FOR VISITING AND READING MANGA - MANHUA - MANHWA"
+            ) == "다음 화에 계속"
+        )
+        #expect(ComicLanguageDetector.stripInlineWatermarks("&ogl 삐력") == "삐력")
+
+        // Archaic Jamo, stray single-char Latin/Katakana, and digit/symbol-glued Hangul noise
+        #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("ㅾㅶ"))
+        #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("-u."))
+        #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("ノ"))
+        #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("ス/"))
+        #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("4임"))
+        #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("4잉"))
+        #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("1임"))
+        #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("1-함을"))
+        #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("큠&"))
+
+        // Artwork-backdrop stray Latin with accent or Hangul+Latin stroke noise
+        let mixedPage = ComicLanguageDetector.detectBubbleLanguages(
+            bubbles: ["안녕하세요", "Vovés", "큠o", "2층"],
+            artworkBackdropIndices: [1, 2, 3]
+        )
+        #expect(mixedPage.dominant == .korean)
+        #expect(mixedPage.perBubble[0] == .korean)
+        #expect(mixedPage.perBubble[1] == nil)
+        #expect(mixedPage.perBubble[2] == nil)
+        #expect(mixedPage.perBubble[3] == .korean)
+
+        // Valid short dialogue, counters, modern Jamo laughter, and Japanese ellipsis preserved
+        #expect(!ComicLanguageDetector.isNoiseOrNonTranslatable("2층"))
+        #expect(!ComicLanguageDetector.isNoiseOrNonTranslatable("9시"))
+        #expect(!ComicLanguageDetector.isNoiseOrNonTranslatable("ㅋㅋㅋ"))
+        #expect(!ComicLanguageDetector.isNoiseOrNonTranslatable("귀엽네ㆅ"))
+        #expect(!ComicLanguageDetector.isNoiseOrNonTranslatable("つ。。。"))
+        #expect(!ComicLanguageDetector.shouldSkipArtworkBackdropBubble("¡Sí!", language: .spanish))
+        #expect(!ComicLanguageDetector.shouldSkipArtworkBackdropBubble("¡Basta!", language: .spanish))
+    }
+
     @Test("Maps chapter language identifiers and identifies English chapters")
     func mapsChapterLanguagesAndDetectsEnglish() {
         #expect(ComicSourceLanguage.from(chapterLanguage: "ko") == .korean)
@@ -1412,11 +1467,27 @@ private func makeTranslationTextPageImage(
         #expect(singlePrompt.contains("English"))
     }
 
-    @Test("Configures Qwen3.5 4B Aidoku v3 as default local model with exact metadata and ChatML formatting")
-    func qwen35AidokuV3LocalModelIntegration() {
-        let qwen35 = LocalLLMModel.qwen35_4B_Aidoku_v3_Q4
+    @Test("Configures Qwen3.5 4B Aidoku v4 as default local model with exact metadata and ChatML formatting")
+    func qwen35AidokuV4LocalModelIntegration() {
+        let qwen35 = LocalLLMModel.qwen35_4B_Aidoku_v4_Q4
         #expect(LocalLLMModel.allCases.first == qwen35)
         #expect(TranslationSettings().localModel.defaultValue == qwen35)
+        #expect(qwen35.chatFormat == .qwen3)
+        #expect(qwen35.filename == "Qwen3.5-4B-Aidoku-v4-Q4_K_M.gguf")
+        #expect(qwen35.approximateBytes == 2_741_241_664)
+        #expect(qwen35.engineId == "local-gguf-qwen35-4b-aidoku-v4-q4")
+        #expect(
+            LocalLLMModel.resolvedDownloadURL(
+                for: qwen35,
+                serverBaseURL: " 192.168.50.77:11436/ "
+            ).absoluteString == "http://192.168.50.77:11436/Qwen3.5-4B-Aidoku-v4-Q4_K_M.gguf"
+        )
+    }
+
+    @Test("Preserves Qwen3.5 4B Aidoku v3 local model metadata and LAN URL resolution")
+    func qwen35AidokuV3LocalModelIntegration() {
+        let qwen35 = LocalLLMModel.qwen35_4B_Aidoku_v3_Q4
+        #expect(LocalLLMModel.allCases.contains(qwen35))
         #expect(qwen35.chatFormat == .qwen3)
         #expect(qwen35.filename == "Qwen3.5-4B-Aidoku-v3-Q4_K_M.gguf")
         #expect(qwen35.approximateBytes == 2_741_241_664)

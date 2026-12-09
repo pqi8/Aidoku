@@ -129,6 +129,8 @@ def main() -> None:
         type=Path,
         default=DEFAULT_WORK_DIR / "datasets/v2_final/blind_exam_series.json",
     )
+    ap.add_argument("--exclude-series-json", type=Path, default=None)
+    ap.add_argument("--val-out-name", default="val_local_v3.jsonl")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_WORK_DIR / "datasets/v3")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--single-prob", type=float, default=0.25)
@@ -139,6 +141,7 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     val_series = set(json.loads(args.val_series_json.read_text(encoding="utf-8")))
     blind_series = set(json.loads(args.blind_series_json.read_text(encoding="utf-8")))
+    extra_excl = set(json.loads(args.exclude_series_json.read_text(encoding="utf-8"))) if (args.exclude_series_json and args.exclude_series_json.exists()) else set()
     assert val_series.isdisjoint(blind_series), "val_series and blind_series overlap!"
 
     report: dict[str, Any] = {}
@@ -156,10 +159,10 @@ def main() -> None:
             single_prob=args.single_prob,
             shuffle=False,
         )
-        val_out = args.out_dir / "val_local_v3.jsonl"
+        val_out = args.out_dir / args.val_out_name
         write_jsonl(val_out, val_rows)
         report["val_filter"] = val_filter_stats
-        report["val_local_v3"] = verify_hygiene(val_rows, "val_local_v3")
+        report[args.val_out_name] = verify_hygiene(val_rows, args.val_out_name)
         report["val_out"] = str(val_out)
 
     if args.train_pairs:
@@ -167,6 +170,7 @@ def main() -> None:
         train_slugs = {r["slug"] for r in train_pairs}
         assert train_slugs.isdisjoint(val_series), f"Leakage with val_series: {train_slugs & val_series}"
         assert train_slugs.isdisjoint(blind_series), f"Leakage with blind_series: {train_slugs & blind_series}"
+        assert train_slugs.isdisjoint(extra_excl), f"Leakage with exclude_series: {train_slugs & extra_excl}"
         train_rows = pack_pairs_to_rows(
             train_pairs,
             seed=args.seed,
