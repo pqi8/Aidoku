@@ -1467,11 +1467,66 @@ private func makeTranslationTextPageImage(
         #expect(singlePrompt.contains("English"))
     }
 
-    @Test("Configures Qwen3.5 4B Aidoku v4 as default local model with exact metadata and ChatML formatting")
+    @Test("Configures Gemma 4 E4B & E2B Aidoku v5 local models with Gemma 4 chat formatting and stop stripping")
+    func gemma4AidokuV5LocalModelIntegration() {
+        let e4b = LocalLLMModel.gemma4_E4B_Aidoku_v5_IQ4
+        let e2b = LocalLLMModel.gemma4_E2B_Aidoku_v5_Q4
+        #expect(LocalLLMModel.allCases.first == e4b)
+        #expect(LocalLLMModel.allCases.contains(e2b))
+        #expect(TranslationSettings().localModel.defaultValue == e4b)
+
+        #expect(e4b.chatFormat == .gemma4)
+        #expect(e4b.filename == "Gemma4-E4B-Aidoku-v5-IQ4_XS.gguf")
+        #expect(e4b.approximateBytes == 5_057_873_504)
+        #expect(e4b.engineId == "local-gguf-gemma4-e4b-aidoku-v5-iq4")
+        #expect(
+            LocalLLMModel.resolvedDownloadURL(
+                for: e4b,
+                serverBaseURL: " 192.168.50.77:11436/ "
+            ).absoluteString == "http://192.168.50.77:11436/Gemma4-E4B-Aidoku-v5-IQ4_XS.gguf"
+        )
+
+        #expect(e2b.chatFormat == .gemma4)
+        #expect(e2b.filename == "Gemma4-E2B-Aidoku-v5-Q4_K_M.gguf")
+        #expect(e2b.approximateBytes == 3_416_124_992)
+        #expect(e2b.engineId == "local-gguf-gemma4-e2b-aidoku-v5-q4")
+        #expect(
+            LocalLLMModel.resolvedDownloadURL(
+                for: e2b,
+                serverBaseURL: " 192.168.50.77:11436/ "
+            ).absoluteString == "http://192.168.50.77:11436/Gemma4-E2B-Aidoku-v5-Q4_K_M.gguf"
+        )
+
+        let formattedWithSystem = LlamaCPPRuntime.formatChatPrompt(
+            chatFormat: .gemma4,
+            systemPrompt: "SYS",
+            userPrompt: "USR"
+        )
+        #expect(
+            formattedWithSystem == "<|turn>system\nSYS<turn|>\n"
+                + "<|turn>user\nUSR<turn|>\n"
+                + "<|turn>model\n"
+        )
+
+        let formattedWithoutSystem = LlamaCPPRuntime.formatChatPrompt(
+            chatFormat: .gemma4,
+            systemPrompt: "",
+            userPrompt: "USR"
+        )
+        #expect(
+            formattedWithoutSystem == "<|turn>user\nUSR<turn|>\n"
+                + "<|turn>model\n"
+        )
+
+        #expect(
+            LlamaCPPTranslationEngine.stripReasoningTags("<|channel>thought\nplanning<channel|>Hello!<turn|>") == "Hello!"
+        )
+    }
+
+    @Test("Preserves Qwen3.5 4B Aidoku v4 local model metadata and LAN URL resolution")
     func qwen35AidokuV4LocalModelIntegration() {
         let qwen35 = LocalLLMModel.qwen35_4B_Aidoku_v4_Q4
-        #expect(LocalLLMModel.allCases.first == qwen35)
-        #expect(TranslationSettings().localModel.defaultValue == qwen35)
+        #expect(LocalLLMModel.allCases.contains(qwen35))
         #expect(qwen35.chatFormat == .qwen3)
         #expect(qwen35.filename == "Qwen3.5-4B-Aidoku-v4-Q4_K_M.gguf")
         #expect(qwen35.approximateBytes == 2_741_241_664)

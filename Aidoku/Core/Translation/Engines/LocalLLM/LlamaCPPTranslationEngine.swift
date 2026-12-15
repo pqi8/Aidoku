@@ -30,6 +30,14 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
         pattern: #"</think>"#,
         options: [.caseInsensitive]
     )
+    private static let gemmaThoughtBlockRegex = try? NSRegularExpression(
+        pattern: #"<\|channel>thought.*?<channel\|>"#,
+        options: [.caseInsensitive, .dotMatchesLineSeparators]
+    )
+    private static let gemmaUnclosedThoughtRegex = try? NSRegularExpression(
+        pattern: #"<\|channel>thought.*$"#,
+        options: [.caseInsensitive, .dotMatchesLineSeparators]
+    )
     private static let numberedLineRegex = try? NSRegularExpression(
         pattern: #"^\s*(?:\[(\d+)\]|(\d+)[\.\)\:])\s*(.+)$"#
     )
@@ -108,12 +116,22 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
             let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
             cleaned = closingThinkRegex.stringByReplacingMatches(in: cleaned, range: range, withTemplate: "")
         }
+        if let gemmaThoughtBlockRegex {
+            let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            cleaned = gemmaThoughtBlockRegex.stringByReplacingMatches(in: cleaned, range: range, withTemplate: "")
+        }
+        if let gemmaUnclosedThoughtRegex {
+            let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            cleaned = gemmaUnclosedThoughtRegex.stringByReplacingMatches(in: cleaned, range: range, withTemplate: "")
+        }
 
         let stopTokens = [
             "[|endofturn|]",
             "<|im_end|>",
             "<|endoftext|>",
             "<|eos|>",
+            "<turn|>",
+            "<eos>",
             "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}2\u{FF5C}>",
             "<\u{FF5C}hy_EOT\u{FF5C}>",
             "<\u{FF5C}hy_end\u{2581}of\u{2581}sentence\u{FF5C}>",

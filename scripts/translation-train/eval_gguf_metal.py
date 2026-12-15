@@ -35,7 +35,7 @@ _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 HANGUL_RE = re.compile(r"[\uAC00-\uD7A3\u1100-\u11FF\u3130-\u318F]")
 ES_DIACRITIC_LEAK_RE = re.compile(r"[¿¡ñÑ]")
-STOP_SEQS = ["<|im_end|>", "<|endoftext|>", "[|endofturn|>"]
+STOP_SEQS = ["<|im_end|>", "<|endoftext|>", "[|endofturn|]", "<turn|>", "<end_of_turn>", "<eos>"]
 
 CH70_PAGES = [
     ("ch70_p0", ["Después de que terminó el evento (?)...", "Bueno, a mí no me importa.", "Pensaste bien.", "Primero decidimos arreglar lo de onlyfans."]),
@@ -419,34 +419,72 @@ def main() -> None:
     ap.add_argument("--judge-model", default="gemma4:26b")
     ap.add_argument("--port", type=int, default=18441)
     ap.add_argument("--models-json", type=str, required=True, help='JSON list of {"label","gguf","arch"}')
+    ap.add_argument("--judge-pairs-json", type=str, default="", help='Optional JSON list of [label_x, label_y] pairs to blind-judge')
+    ap.add_argument("--skip-existing", action="store_true", help="Skip model eval if <label>_preds.jsonl already exists")
     args = ap.parse_args()
 
     blind_rows = [json.loads(l) for l in args.blind_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
     models = json.loads(args.models_json)
     summaries: list[dict[str, Any]] = []
     for idx, m in enumerate(models):
-        s = run_eval_model(
-            label=m["label"],
-            gguf_path=Path(m["gguf"]),
-            arch=m["arch"],
-            blind_rows=blind_rows,
-            out_dir=args.out_dir,
-            llama_server=args.llama_server,
-            port=args.port + idx,
-        )
+        preds_file = args.out_dir / f"{m['label']}_preds.jsonl"
+        if args.skip_existing and preds_file.exists():
+            print(f"[{m['label']}] Using existing predictions at {preds_file}", flush=True)
+            pred_rows = [json.loads(l) for l in preds_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+            def _recompute(sub_preds, sub_blind):
+                hyps = [p for r in sub_preds for p in r["preds"]]
+                refs = [t for b in sub_blind for t in b["en_targets"]]
+                b_items = [r for r in sub_preds if r["expected_count"] > 1]
+                b_ok = sum(1 for r in b_items if r["parse_ok"])
+                bub_n = sum(r["expected_count"] for r in sub_preds)
+                no_leak = sum(sum(1 for fl in r["no_leak_flags"] if fl) for r in sub_preds)
+                h_chars = sum(len(h) for h in hyps)
+                r_chars = max(1, sum(len(ref) for ref in refs))
+                return {
+                    "items": len(sub_preds),
+                    "bubbles": bub_n,
+                    "batch_parse_pct": round(100.0 * b_ok / max(1, len(b_items)), 1),
+                    "batch_hits": f"{b_ok}/{len(b_items)}",
+                    "zero_leak_pct": round(100.0 * no_leak / max(1, bub_n), 1),
+                    "chrf_pp": round(chrf_pp(hyps, refs), 2),
+                    "bleu": round(corpus_bleu(hyps, refs), 2),
+                    "len_ratio": round(h_chars / r_chars, 3),
+                    "avg_latency_ms": int(round(sum(r["latency_ms"] for r in sub_preds) / max(1, len(sub_preds)))),
+                }
+            s = _recompute(pred_rows, blind_rows)
+            s["label"] = m["label"]
+            s["arch"] = m["arch"]
+            s["gguf_bytes"] = Path(m["gguf"]).stat().st_size if Path(m["gguf"]).exists() else 0
+            s["by_lang"] = {
+                lang: _recompute([r for r in pred_rows if r["src_lang"] == lang], [b for b in blind_rows if b["src_lang"] == lang])
+                for lang in ("ko", "es")
+            }
+        else:
+            s = run_eval_model(
+                label=m["label"],
+                gguf_path=Path(m["gguf"]),
+                arch=m["arch"],
+                blind_rows=blind_rows,
+                out_dir=args.out_dir,
+                llama_server=args.llama_server,
+                port=args.port + idx,
+            )
         summaries.append(s)
         print("SUMMARY", json.dumps(s, ensure_ascii=False), flush=True)
 
     judge_results = {}
     labels = [m["label"] for m in models]
-    if len(labels) >= 3:
-        # Judge 1: candidate base 1 vs candidate base 2; Judge 2 & 3: each base vs shipped v2
+    if args.judge_pairs_json:
+        pairs_to_judge = json.loads(args.judge_pairs_json)
+    elif len(labels) >= 3:
         pairs_to_judge = [(labels[1], labels[2]), (labels[1], labels[0]), (labels[2], labels[0])]
-        for lx, ly in pairs_to_judge:
-            print(f"Running 100-item Gemma4-26B blind judge: {lx} vs {ly}...", flush=True)
-            jr = judge_pair(lx, ly, blind_rows, args.out_dir, args.ollama_url, args.judge_model)
-            judge_results[f"{lx}_vs_{ly}"] = jr
-            print("JUDGE", f"{lx}_vs_{ly}", json.dumps(jr), flush=True)
+    else:
+        pairs_to_judge = []
+    for lx, ly in pairs_to_judge:
+        print(f"Running 100-item {args.judge_model} blind judge: {lx} vs {ly}...", flush=True)
+        jr = judge_pair(lx, ly, blind_rows, args.out_dir, args.ollama_url, args.judge_model)
+        judge_results[f"{lx}_vs_{ly}"] = jr
+        print("JUDGE", f"{lx}_vs_{ly}", json.dumps(jr), flush=True)
 
     scoreboard = {"models": summaries, "judge": judge_results}
     (args.out_dir / "scoreboard.json").write_text(json.dumps(scoreboard, ensure_ascii=False, indent=2), encoding="utf-8")

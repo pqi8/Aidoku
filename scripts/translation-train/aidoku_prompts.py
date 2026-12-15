@@ -60,10 +60,40 @@ def build_local_prompts(
     src_lang: str = "ko",
 ) -> tuple[str, str]:
     """Build (system_prompt, user_prompt) matching LlamaCPPTranslationEngine.swift."""
-    assert arch in ("exaone4", "hymt2", "qwen3_local", "qwen3_2507_local", "qwen35_local")
+    assert arch in (
+        "exaone4",
+        "hymt2",
+        "qwen3_local",
+        "qwen3_2507_local",
+        "qwen35_local",
+        "gemma4_local",
+        "gemma3_local",
+        "translategemma_native",
+    )
     lang_name = _resolve_lang_name(src_lang)
     is_hymt2 = arch == "hymt2"
     n = len(src_bubbles)
+
+    if arch == "translategemma_native":
+        if n == 1:
+            sanitized = sanitize_line(src_bubbles[0])
+            user_prompt = (
+                f"You are a professional {lang_name} ({src_lang}) to English (en) translator. "
+                f"Your goal is to accurately convey the meaning and nuances of the original {lang_name} text "
+                "while adhering to English grammar, vocabulary, and cultural sensitivities. "
+                "Produce only the English translation, without any additional explanations or commentary. "
+                f"Please translate the following {lang_name} text into English:\n\n\n{sanitized}"
+            )
+            return "", user_prompt
+        numbered = "\n".join(f"{i}. {sanitize_line(b)}" for i, b in enumerate(src_bubbles, 1))
+        user_prompt = (
+            f"You are a professional {lang_name} ({src_lang}) to English (en) translator. "
+            f"Your goal is to accurately convey the meaning and nuances of the original {lang_name} text "
+            "while adhering to English grammar, vocabulary, and cultural sensitivities. "
+            f"Produce only the numbered English translations (1. to {n}.), without any additional explanations or commentary. "
+            f"Please translate the following {lang_name} text into English:\n\n\n{numbered}"
+        )
+        return "", user_prompt
 
     if n > 1:
         system_prompt = (
@@ -206,7 +236,16 @@ def render_chat_pair(
         raise ValueError("Either src_bubbles or ko_bubbles must be provided")
     prev = prev_lines or []
 
-    if arch in ("exaone4", "hymt2", "qwen3_local", "qwen3_2507_local", "qwen35_local"):
+    if arch in (
+        "exaone4",
+        "hymt2",
+        "qwen3_local",
+        "qwen3_2507_local",
+        "qwen35_local",
+        "gemma4_local",
+        "gemma3_local",
+        "translategemma_native",
+    ):
         sys_p, usr_p = build_local_prompts(bubbles, prev, arch, src_lang=src_lang)
     elif arch == "qwen3":
         sys_p, usr_p = build_remote_prompts(bubbles, prev, src_lang=src_lang)
@@ -214,6 +253,27 @@ def render_chat_pair(
         raise ValueError(f"Unsupported arch: {arch}")
 
     ans = format_target_text(en_targets) if en_targets is not None else ""
+
+    if arch == "gemma4_local":
+        if sys_p:
+            prompt = (
+                f"<|turn>system\n{sys_p}<turn|>\n"
+                f"<|turn>user\n{usr_p}<turn|>\n"
+                "<|turn>model\n"
+            )
+        else:
+            prompt = (
+                f"<|turn>user\n{usr_p}<turn|>\n"
+                "<|turn>model\n"
+            )
+        completion = f"{ans}<turn|>\n" if en_targets is not None else ""
+        return prompt, completion
+
+    if arch in ("gemma3_local", "translategemma_native"):
+        body = f"{sys_p}\n\n{usr_p}" if sys_p else usr_p
+        prompt = f"<start_of_turn>user\n{body}<end_of_turn>\n<start_of_turn>model\n"
+        completion = f"{ans}<end_of_turn>\n" if en_targets is not None else ""
+        return prompt, completion
 
     if arch == "exaone4":
         if sys_p:
@@ -259,12 +319,17 @@ def strip_reasoning_and_stops(raw: str) -> str:
     cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.I)
     cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.I | re.S)
     cleaned = re.sub(r"</think>", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"<\|channel>thought[\s\S]*?<channel\|>", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"<\|channel>thought.*$", "", cleaned, flags=re.I | re.S)
     cleaned = re.sub(r"```(?:[a-z]+)?", "", cleaned, flags=re.I).replace("```", "")
     for tok in (
         "[|endofturn|]",
         "<|im_end|>",
         "<|endoftext|>",
         "<|eos|>",
+        "<turn|>",
+        "<end_of_turn>",
+        "<eos>",
         HY_EOS,
         HY_EOT,
         HY_END_SENT,

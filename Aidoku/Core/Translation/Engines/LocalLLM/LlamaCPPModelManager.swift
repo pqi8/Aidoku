@@ -638,6 +638,8 @@ actor LlamaCPPRuntime {
             "<|im_end|>",
             "<|endoftext|>",
             "<|eos|>",
+            "<turn|>",
+            "<eos>",
             "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}2\u{FF5C}>",
             "<\u{FF5C}hy_EOT\u{FF5C}>",
             "<\u{FF5C}hy_end\u{2581}of\u{2581}sentence\u{FF5C}>"
@@ -975,6 +977,15 @@ actor LlamaCPPRuntime {
                     "<|im_start|>system\n\(systemPrompt)<|im_end|>\n"
                         + "<|im_start|>user\n\(userPrompt)<|im_end|>\n"
                         + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                }
+            case .gemma4:
+                if systemPrompt.isEmpty {
+                    "<|turn>user\n\(userPrompt)<turn|>\n"
+                        + "<|turn>model\n"
+                } else {
+                    "<|turn>system\n\(systemPrompt)<turn|>\n"
+                        + "<|turn>user\n\(userPrompt)<turn|>\n"
+                        + "<|turn>model\n"
                 }
             case .modelTemplate:
                 nil

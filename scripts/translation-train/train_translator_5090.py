@@ -45,6 +45,9 @@ DEFAULT_MODELS = {
     "qwen3_local": "Qwen/Qwen3-4B",
     "qwen3_2507_local": "Qwen/Qwen3-4B-Instruct-2507",
     "qwen35_local": "Qwen/Qwen3.5-4B",
+    "gemma4_local": "google/gemma-4-E2B-it",
+    "gemma3_local": "unsloth/gemma-3-4b-it",
+    "translategemma_native": "google/translategemma-4b-it",
 }
 
 DEFAULT_LRS = {
@@ -54,6 +57,9 @@ DEFAULT_LRS = {
     "qwen3_local": 1.0e-4,
     "qwen3_2507_local": 1.0e-4,
     "qwen35_local": 1.0e-4,
+    "gemma4_local": 1.0e-4,
+    "gemma3_local": 1.0e-4,
+    "translategemma_native": 5.0e-5,
 }
 
 LORA_TARGETS = [
@@ -74,6 +80,17 @@ QWEN35_TEXT_LORA_REGEX = (
     r"mlp\.(gate_proj|up_proj|down_proj)"
     r")$"
 )
+
+# Text-only projections on multimodal Gemma 3 / Gemma 4, keeping vision & audio towers frozen.
+GEMMA_TEXT_LORA_REGEX = (
+    r".*language_model\.layers\.\d+\.("
+    r"self_attn\.(q_proj|k_proj|v_proj|o_proj)|"
+    r"mlp\.(gate_proj|up_proj|down_proj)"
+    r")$"
+)
+
+NEEDS_BOS_ARCHS = {"gemma4_local", "gemma3_local", "translategemma_native"}
+MULTIMODAL_TEXT_ARCHS = {"qwen35_local", "gemma4_local", "gemma3_local", "translategemma_native"}
 
 
 def get_peak_rss_gb() -> float | None:
@@ -166,6 +183,9 @@ def load_tokenized_examples(
             src_lang=src_lang,
         )
         p_ids = tok.encode(prompt, add_special_tokens=False)
+        if arch in NEEDS_BOS_ARCHS and tok.bos_token_id is not None:
+            if not p_ids or p_ids[0] != tok.bos_token_id:
+                p_ids = [tok.bos_token_id] + p_ids
         a_ids = tok.encode(completion, add_special_tokens=False)
         full_ids = p_ids + a_ids
         if not a_ids or len(full_ids) > max_seq_len:
@@ -185,8 +205,20 @@ def verify_eos_tokenization(tok: Any, arch: str) -> None:
         "qwen3_local": "<|im_end|>",
         "qwen3_2507_local": "<|im_end|>",
         "qwen35_local": "<|im_end|>",
+        "gemma4_local": "<turn|>",
+        "gemma3_local": "<end_of_turn>",
+        "translategemma_native": "<end_of_turn>",
     }[arch]
     ids = tok.encode(expected_eos, add_special_tokens=False)
+    if arch in ("gemma4_local", "gemma3_local", "translategemma_native"):
+        assert len(ids) == 1, f"Turn-end token mismatch for {arch}: encode({ascii(expected_eos)})={ids}"
+        assert tok.bos_token_id is not None, f"Missing bos_token_id for {arch}"
+        print(
+            f"[train] Verified special tokens for {arch}: bos={tok.bos_token_id}, "
+            f"turn_end={ascii(expected_eos)} -> id={ids[0]}, eos={tok.eos_token_id}",
+            flush=True,
+        )
+        return
     assert len(ids) == 1 and ids[0] == tok.eos_token_id, (
         f"EOS mismatch for {arch}: encode({ascii(expected_eos)})={ids}, tok.eos_token_id={tok.eos_token_id}"
     )
@@ -242,7 +274,17 @@ def main() -> None:
     ap.add_argument(
         "--arch",
         required=True,
-        choices=("exaone4", "hymt2", "qwen3", "qwen3_local", "qwen3_2507_local", "qwen35_local"),
+        choices=(
+            "exaone4",
+            "hymt2",
+            "qwen3",
+            "qwen3_local",
+            "qwen3_2507_local",
+            "qwen35_local",
+            "gemma4_local",
+            "gemma3_local",
+            "translategemma_native",
+        ),
     )
     ap.add_argument("--model", default="")
     ap.add_argument("--train", type=Path, required=True)
@@ -301,20 +343,28 @@ def main() -> None:
         )
 
         is_qwen35 = args.arch == "qwen35_local"
+        is_gemma_mm = args.arch in ("gemma4_local", "gemma3_local", "translategemma_native")
+        compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
         if is_qwen35:
             model = AutoModelForImageTextToText.from_pretrained(
                 model_id,
-                dtype=torch.bfloat16,
+                dtype=compute_dtype,
                 device_map="cuda:0",
                 use_kernels=False,
+                low_cpu_mem_usage=True,
+            )
+        elif is_gemma_mm:
+            model = AutoModelForImageTextToText.from_pretrained(
+                model_id,
+                dtype=compute_dtype,
+                device_map="cuda:0",
                 low_cpu_mem_usage=True,
             )
         else:
             model = AutoModelForCausalLM.from_pretrained(
                 model_id,
-                dtype=torch.bfloat16,
+                dtype=compute_dtype,
                 device_map="cuda:0",
-                use_kernels=False,
                 low_cpu_mem_usage=True,
             )
         # Unconditional gradient checkpointing (prevents Windows WDDM VRAM spill on 4B+ models)
@@ -326,7 +376,12 @@ def main() -> None:
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
             model.enable_input_require_grads()
 
-        lora_targets: Any = QWEN35_TEXT_LORA_REGEX if is_qwen35 else LORA_TARGETS
+        if is_qwen35:
+            lora_targets: Any = QWEN35_TEXT_LORA_REGEX
+        elif is_gemma_mm:
+            lora_targets = GEMMA_TEXT_LORA_REGEX
+        else:
+            lora_targets = LORA_TARGETS
         lora_cfg = LoraConfig(
             task_type=TaskType.CAUSAL_LM,
             r=args.rank,
@@ -350,7 +405,7 @@ def main() -> None:
         eval_interval = max(1, math.ceil((steps_per_epoch * args.eval_every_frac) / args.grad_accum))
         if args.max_steps > 0:
             eval_interval = min(eval_interval, max(1, total_opt_steps // 2))
-        eval_bs = max(1, args.batch_size if is_qwen35 else args.batch_size * 2)
+        eval_bs = max(1, args.batch_size if (is_qwen35 or is_gemma_mm) else args.batch_size * 2)
 
         optimizer = torch.optim.AdamW(
             [p for p in model.parameters() if p.requires_grad],

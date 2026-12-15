@@ -8,6 +8,8 @@
 import Foundation
 
 enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable {
+    case gemma4_E4B_Aidoku_v5_IQ4 = "gemma4-e4b-aidoku-v5-iq4"
+    case gemma4_E2B_Aidoku_v5_Q4 = "gemma4-e2b-aidoku-v5-q4"
     case qwen35_4B_Aidoku_v4_Q4 = "qwen35-4b-aidoku-v4-q4"
     case qwen35_4B_Aidoku_v3_Q4 = "qwen35-4b-aidoku-v3-q4"
     case qwen3_4B_Aidoku_v2_Q4 = "qwen3-4b-aidoku-v2-q4"
@@ -17,6 +19,7 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
     case hyMT2_1_8B_Q4 = "hy-mt2-1.8b-q4"
 
     enum ChatFormat: Sendable {
+        case gemma4
         case qwen3
         case exaone4
         case exaone35
@@ -42,7 +45,8 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     static func resolvedDownloadURL(for model: LocalLLMModel, serverBaseURL: String) -> URL {
         switch model {
-            case .qwen35_4B_Aidoku_v4_Q4, .qwen35_4B_Aidoku_v3_Q4, .qwen3_4B_Aidoku_v2_Q4:
+            case .gemma4_E4B_Aidoku_v5_IQ4, .gemma4_E2B_Aidoku_v5_Q4,
+                 .qwen35_4B_Aidoku_v4_Q4, .qwen35_4B_Aidoku_v3_Q4, .qwen3_4B_Aidoku_v2_Q4:
                 let base = normalizedServerBaseURL(serverBaseURL)
                 return URL(string: "\(base)/\(model.filename)")
                     ?? URL(string: "\(defaultLocalModelServerURL)/\(model.filename)")!
@@ -63,6 +67,8 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var displayName: String {
         switch self {
+            case .gemma4_E4B_Aidoku_v5_IQ4: "Gemma 4 E4B Aidoku v5 (IQ4)"
+            case .gemma4_E2B_Aidoku_v5_Q4: "Gemma 4 E2B Aidoku v5 (Q4)"
             case .qwen35_4B_Aidoku_v4_Q4: "Qwen3.5 4B Aidoku v4 (Q4)"
             case .qwen35_4B_Aidoku_v3_Q4: "Qwen3.5 4B Aidoku v3 (Q4)"
             case .qwen3_4B_Aidoku_v2_Q4: "Qwen3 4B Aidoku v2 (Q4)"
@@ -75,7 +81,9 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var subtitle: String {
         switch self {
-            case .qwen35_4B_Aidoku_v4_Q4: "Fine-tuned Qwen3.5 KO/ES manhwa (SFT+DPO) · ~2.74 GB · Best on-device"
+            case .gemma4_E4B_Aidoku_v5_IQ4: "Fine-tuned Gemma 4 E4B KO/ES manhwa (SFT+DPO) · ~5.06 GB · Best quality"
+            case .gemma4_E2B_Aidoku_v5_Q4: "Fine-tuned Gemma 4 E2B KO/ES manhwa · ~3.42 GB · Fast & compact"
+            case .qwen35_4B_Aidoku_v4_Q4: "Fine-tuned Qwen3.5 KO/ES manhwa (SFT+DPO) · ~2.74 GB · Previous v4"
             case .qwen35_4B_Aidoku_v3_Q4: "Fine-tuned Qwen3.5 KO/ES manhwa · ~2.74 GB · Previous v3"
             case .qwen3_4B_Aidoku_v2_Q4: "Fine-tuned Qwen3 KO/ES manhwa · ~2.50 GB · Previous v2"
             case .exaone4_1_2B_Q4: "Korean, Spanish · ~812 MB · Fastest"
@@ -87,6 +95,8 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var filename: String {
         switch self {
+            case .gemma4_E4B_Aidoku_v5_IQ4: "Gemma4-E4B-Aidoku-v5-IQ4_XS.gguf"
+            case .gemma4_E2B_Aidoku_v5_Q4: "Gemma4-E2B-Aidoku-v5-Q4_K_M.gguf"
             case .qwen35_4B_Aidoku_v4_Q4: "Qwen3.5-4B-Aidoku-v4-Q4_K_M.gguf"
             case .qwen35_4B_Aidoku_v3_Q4: "Qwen3.5-4B-Aidoku-v3-Q4_K_M.gguf"
             case .qwen3_4B_Aidoku_v2_Q4: "Qwen3-4B-Aidoku-v2-Q4_K_M.gguf"
@@ -103,6 +113,8 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var approximateBytes: Int64 {
         switch self {
+            case .gemma4_E4B_Aidoku_v5_IQ4: 5_057_873_504
+            case .gemma4_E2B_Aidoku_v5_Q4: 3_416_124_992
             case .qwen35_4B_Aidoku_v4_Q4: 2_741_241_664
             case .qwen35_4B_Aidoku_v3_Q4: 2_741_241_664
             case .qwen3_4B_Aidoku_v2_Q4: 2_497_280_448
@@ -115,6 +127,7 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var chatFormat: ChatFormat {
         switch self {
+            case .gemma4_E4B_Aidoku_v5_IQ4, .gemma4_E2B_Aidoku_v5_Q4: .gemma4
             case .qwen35_4B_Aidoku_v4_Q4, .qwen35_4B_Aidoku_v3_Q4, .qwen3_4B_Aidoku_v2_Q4: .qwen3
             case .exaone4_1_2B_Q4, .exaone4_1_2B_Q8: .exaone4
             case .exaone35_2_4B_Q4: .exaone35

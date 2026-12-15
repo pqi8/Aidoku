@@ -39,7 +39,14 @@ from transformers import (
 )
 
 from aidoku_prompts import render_chat_pair
-from train_translator_5090 import LORA_TARGETS, QWEN35_TEXT_LORA_REGEX, get_peak_rss_gb, verify_eos_tokenization
+from train_translator_5090 import (
+    GEMMA_TEXT_LORA_REGEX,
+    LORA_TARGETS,
+    NEEDS_BOS_ARCHS,
+    QWEN35_TEXT_LORA_REGEX,
+    get_peak_rss_gb,
+    verify_eos_tokenization,
+)
 
 
 @contextmanager
@@ -88,6 +95,9 @@ def load_dpo_items(
             p_r, a_r = render_chat_pair(arch, src_bubbles, prev_lines, rejected_targets, src_lang=src_lang)
             assert p_c == p_r
             p_ids = tok.encode(p_c, add_special_tokens=False)
+            if arch in NEEDS_BOS_ARCHS and tok.bos_token_id is not None:
+                if not p_ids or p_ids[0] != tok.bos_token_id:
+                    p_ids = [tok.bos_token_id] + p_ids
             c_ids = tok.encode(a_c, add_special_tokens=False)
             r_ids = tok.encode(a_r, add_special_tokens=False)
             if not c_ids or not r_ids:
@@ -147,7 +157,11 @@ def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="BF16 LoRA DPO refinement for Aidoku translators on RTX 5090.")
-    ap.add_argument("--arch", default="qwen35_local", choices=("qwen35_local", "qwen3_local", "qwen3"))
+    ap.add_argument(
+        "--arch",
+        default="qwen35_local",
+        choices=("qwen35_local", "qwen3_local", "qwen3", "gemma4_local", "gemma3_local", "translategemma_native", "hymt2", "exaone4"),
+    )
     ap.add_argument("--model", required=True, help="Path to Stage-1 merged_bf16 SFT checkpoint.")
     ap.add_argument("--train", type=Path, required=True)
     ap.add_argument("--valid", type=Path, required=True)
@@ -181,14 +195,30 @@ def main() -> None:
         print(f"[dpo] Loaded train={len(train_items)}, val={len(val_items)}", flush=True)
 
         is_qwen35 = args.arch == "qwen35_local"
-        cls = AutoModelForImageTextToText if is_qwen35 else AutoModelForCausalLM
-        model = cls.from_pretrained(
-            args.model,
-            dtype=torch.bfloat16,
-            device_map="cuda:0",
-            use_kernels=False,
-            low_cpu_mem_usage=True,
-        )
+        is_gemma_mm = args.arch in ("gemma4_local", "gemma3_local", "translategemma_native")
+        compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        if is_qwen35:
+            model = AutoModelForImageTextToText.from_pretrained(
+                args.model,
+                dtype=compute_dtype,
+                device_map="cuda:0",
+                use_kernels=False,
+                low_cpu_mem_usage=True,
+            )
+        elif is_gemma_mm:
+            model = AutoModelForImageTextToText.from_pretrained(
+                args.model,
+                dtype=compute_dtype,
+                device_map="cuda:0",
+                low_cpu_mem_usage=True,
+            )
+        else:
+            model = AutoModelForCausalLM.from_pretrained(
+                args.model,
+                dtype=compute_dtype,
+                device_map="cuda:0",
+                low_cpu_mem_usage=True,
+            )
         model.config.use_cache = False
         if hasattr(model.config, "text_config") and model.config.text_config is not None:
             model.config.text_config.use_cache = False
@@ -196,7 +226,12 @@ def main() -> None:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         model.enable_input_require_grads()
 
-        lora_targets: Any = QWEN35_TEXT_LORA_REGEX if is_qwen35 else LORA_TARGETS
+        if is_qwen35:
+            lora_targets: Any = QWEN35_TEXT_LORA_REGEX
+        elif is_gemma_mm:
+            lora_targets = GEMMA_TEXT_LORA_REGEX
+        else:
+            lora_targets = LORA_TARGETS
         model = get_peft_model(
             model,
             LoraConfig(
