@@ -576,7 +576,44 @@ actor LlamaCPPRuntime {
         let stopSequences: [String]
     }
 
+    private final class LogRecorder: @unchecked Sendable {
+        static let shared = LogRecorder()
+        private let lock = NSLock()
+        private var recentErrors: [String] = []
+
+        func reset() {
+            lock.lock()
+            recentErrors.removeAll(keepingCapacity: true)
+            lock.unlock()
+        }
+
+        func record(level: ggml_log_level, message: String) {
+            guard level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN else { return }
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            lock.lock()
+            recentErrors.append(trimmed)
+            if recentErrors.count > 6 {
+                recentErrors.removeFirst(recentErrors.count - 6)
+            }
+            lock.unlock()
+        }
+
+        func summary() -> String? {
+            lock.lock()
+            let joined = recentErrors.joined(separator: " | ")
+            lock.unlock()
+            return joined.isEmpty ? nil : joined
+        }
+    }
+
     private static let ensureBackendInitialized: Void = {
+        let logCallback: ggml_log_callback = { level, text, _ in
+            guard let text else { return }
+            LogRecorder.shared.record(level: level, message: String(cString: text))
+        }
+        llama_log_set(logCallback, nil)
+        ggml_log_set(logCallback, nil)
         llama_backend_init()
     }()
 
@@ -780,15 +817,41 @@ actor LlamaCPPRuntime {
             throw ComicTranslationError.localModelNotDownloaded(model)
         }
 
-        var modelParams = llama_model_default_params()
+        let preferredLazyMode: llama_lazy_mode = model.chatFormat == .gemma4
+            ? LLAMA_LAZY_MODE_ON
+            : LLAMA_LAZY_MODE_AUTO
+        let loadAttempts: [(gpuLayers: Int32, loadMode: llama_load_mode, lazyMode: llama_lazy_mode)]
         #if targetEnvironment(simulator)
-        modelParams.n_gpu_layers = 0
+        loadAttempts = [
+            (0, LLAMA_LOAD_MODE_MMAP, preferredLazyMode),
+            (0, LLAMA_LOAD_MODE_NONE, LLAMA_LAZY_MODE_OFF)
+        ]
         #else
-        modelParams.n_gpu_layers = 99
+        loadAttempts = [
+            (99, LLAMA_LOAD_MODE_MMAP, preferredLazyMode),
+            (99, LLAMA_LOAD_MODE_NONE, LLAMA_LAZY_MODE_OFF),
+            (0, LLAMA_LOAD_MODE_MMAP, preferredLazyMode)
+        ]
         #endif
 
-        guard let modelPtr = modelURL.path.withCString({ llama_model_load_from_file($0, modelParams) }) else {
-            throw ComicTranslationError.translationFailed("Failed to load \(model.displayName).")
+        var loadedModelPtr: OpaquePointer?
+        var lastLoadError: String?
+        for attempt in loadAttempts {
+            LogRecorder.shared.reset()
+            var modelParams = llama_model_default_params()
+            modelParams.n_gpu_layers = attempt.gpuLayers
+            modelParams.load_mode = attempt.loadMode
+            modelParams.lazy_mode = attempt.lazyMode
+            if let ptr = modelURL.path.withCString({ llama_model_load_from_file($0, modelParams) }) {
+                loadedModelPtr = ptr
+                break
+            }
+            lastLoadError = LogRecorder.shared.summary()
+        }
+
+        guard let modelPtr = loadedModelPtr else {
+            let detail = lastLoadError.map { " (\($0))" } ?? ""
+            throw ComicTranslationError.translationFailed("Failed to load \(model.displayName)\(detail).")
         }
 
         let threads = Int32(max(2, min(ProcessInfo.processInfo.activeProcessorCount - 2, 6)))
@@ -798,9 +861,11 @@ actor LlamaCPPRuntime {
         ctxParams.n_threads = threads
         ctxParams.n_threads_batch = threads
 
+        LogRecorder.shared.reset()
         guard let ctxPtr = llama_init_from_model(modelPtr, ctxParams) else {
+            let detail = LogRecorder.shared.summary().map { " (\($0))" } ?? ""
             llama_model_free(modelPtr)
-            throw ComicTranslationError.translationFailed("Failed to initialize context for \(model.displayName).")
+            throw ComicTranslationError.translationFailed("Failed to initialize context for \(model.displayName)\(detail).")
         }
 
         guard let vocab = llama_model_get_vocab(modelPtr) else {
