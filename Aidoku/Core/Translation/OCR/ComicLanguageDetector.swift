@@ -44,7 +44,7 @@ enum ComicLanguageDetector {
         options: [.caseInsensitive]
     )
     private static let pirateWatermarkRegex = try? NSRegularExpression(
-        pattern: #"(?:뉴엑스툰|뉴엑스톤|뉴엑스분|뉴엑스|뉴역스|뉴액|엑스톤|뉴욕스토|뉴토끼|마나토끼|블랙툰|툰코|호두코믹스|구글\s*검색|가장\s*빠른\s*웹툰|무료\s*웹툰|웹툰\s*미리보기|최신화\s*업데이트[!?.]*|지금\s*바로\s*여기서\s*읽어보세요[!?.]*|야툰|늑대닷컴|newxtoon\d*|wxtoor\w*|newtoki\d*|manatoki\d*|blacktoon\d*|toonkor\d*|toontop|toonily|manhwa18|manhwaweb|templescan\w*|yugenmangas|olympusscan\w*|lectormanga|falco\s*scan|lust\s+uchuujin|thanks\s+for\s+visiting\s+and\s+reading|manga\s*[-–—]\s*manhua\s*[-–—]\s*manhwa)"#,
+        pattern: #"(?:뉴엑스툰|뉴엑스톤|뉴엑스분|뉴엑스|뉴역스|뉴액|엑스톤|뉴욕스토|뉴토끼|마나토끼|블랙툰|툰코|호두코믹스|짬툰|잡툰|구글\s*검색|(?:가장\s*(?:빠른|빠라|다른|마른|나는)\s*)?(?:\d*\s*(?:웹|업|맵)[툰문통분]\s*(?:[제세]?\s*공\s*[사자시]이?트?|[제세]공사)|입문\s*(?:[제세]\s*공\s*[사자]이?트?|공사이)|남은\s*공[사자]이?트)|(?:웹|맵)[툰문통분]\s*(?:왕국|장국)(?:[가-힣]*\s*\d*%?)?|무료\s*웹툰|웹툰\s*미리보기|최신화\s*업데이트[!?.]*|지금\s*바로\s*여기서\s*읽어보세요[!?.]*|야툰|늑대닷컴|newxtoon\d*|wxtoor\w*|(?:(?:https?|htp?s|hups|hi\s*ips):(?://)?\s*)?(?:new\s*tok[a-z0-9@._-]*|nextok[a-z0-9@._-]*|neintok[a-z0-9@._-]*|inemto[a-z0-9@._-]*|nemionito[a-z0-9:._-]*|wnentoki[a-z0-9,\s._‚-]*|ji\s*aes\.com[a-z]?)|manatoki\d*|blacktoon\d*|toonkor\d*|toontop|toonily|manhwa18|manga18fx(?:\.[a-z]+)?|submanhwa\.com\*?|¡?lee\s+en\s+[np]uestra\s+web!?|manhwaweb|templescan\w*|yugenmangas|olympusscan\w*|lectormanga|falco\s*scan|lust\s+uchuujin|thanks\s+for\s+visiting\s+and\s+reading|manga\s*[-–—]\s*manhua\s*[-–—]\s*manhwa)"#,
         options: [.caseInsensitive]
     )
     private static let standaloneWatermarkLogoRegex = try? NSRegularExpression(
@@ -52,7 +52,7 @@ enum ComicLanguageDetector {
         options: [.caseInsensitive]
     )
     private static let inlineWatermarkRegex = try? NSRegularExpression(
-        pattern: #"(?:(?:i?toon|toan|noo\.?|noc|pru)\s*)?[(\[《]?(?:뉴엑스[툰톤분]?|뉴엑스|뉴역스|뉴액|엑스톤|뉴욕스토|뉴토끼|마나토끼|블랙툰|툰코|호두코믹스|최신화\s*업데이트[!?.]*|지금\s*바로\s*여기서\s*읽어보세요[!?.]*|newxtoon\d*(?:\.[a-z]+)?|wxtoor\w*|newtoki\d*(?:\.[a-z]+)?|manatoki\d*(?:\.[a-z]+)?|blacktoon\d*(?:\.[a-z]+)?|thanks\s+for\s+visiting\s+and\s+reading|manga\s*[-–—]\s*manhua\s*[-–—]\s*manhwa)[)\]》]?"#,
+        pattern: #"(?:(?:i?toon|toan|noo\.?|noc|pru)\s*)?[(\[《{]?(?:뉴엑스[툰톤분]?|뉴엑스|뉴역스|뉴액|엑스톤|뉴욕스토|뉴토끼|마나토끼|블랙툰|툰코|호두코믹스|짬툰|잡툰|(?:가장\s*(?:빠른|빠라|다른|마른|나는)\s*)?(?:\d*\s*(?:웹|업|맵)[툰문통분]\s*(?:[제세]?\s*공\s*[사자시]이?트?|[제세]공사)|입문\s*(?:[제세]\s*공\s*[사자]이?트?|공사이)|남은\s*공[사자]이?트)|(?:웹|맵)[툰문통분]\s*(?:왕국|장국)(?:[가-힣]*\s*\d*%?)?|최신화\s*업데이트[!?.]*|지금\s*바로\s*여기서\s*읽어보세요[!?.]*|newxtoon\d*(?:\.[a-z]+)?|wxtoor\w*|(?:(?:https?|htp?s|hups|hi\s*ips):(?://)?\s*)?(?:new\s*tok[a-z0-9@._/-]*|nextok[a-z0-9@._/-]*|neintok[a-z0-9@._/-]*|inemto[a-z0-9@._/-]*|nemionito[a-z0-9:._-]*|wnentoki[a-z0-9,\s._‚-]*|ji\s*aes\.com[a-z]?)|manatoki\d*(?:\.[a-z]+)?|blacktoon\d*(?:\.[a-z]+)?|manga18fx(?:\.[a-z]+)?|submanhwa\.com\*?|¡?lee\s+en\s+[np]uestra\s+web!?|thanks\s+for\s+visiting\s+and\s+reading|manga\s*[-–—]\s*manhua\s*[-–—]\s*manhwa)[)\]》}]?"#,
         options: [.caseInsensitive]
     )
     private static let leadingSymbolNoiseBeforeHangulRegex = try? NSRegularExpression(
@@ -82,6 +82,21 @@ enum ComicLanguageDetector {
     )
     private static let ocrSpanishInvertedExclamationRegex = try? NSRegularExpression(
         pattern: #"(?:^|([.!?…]\s+))[Ii](no|s[ií]|qu[eé]|espera|mierda|vaya|vamos|claro|maldita|basta|c[aá]llate|cuidado|dios|carajo|joder|qu[eé]date|d[eé]jame|su[eé]ltame|para|oye|mira|te|lo|la|me|se|ya|ni|por|pero|as[ií])\b"#
+    )
+    private static let ocrSpanishDoubleBangIRegex = try? NSRegularExpression(
+        pattern: #"¡[Il](s[ií]|no|qu[eé]|espera|mierda|vaya|vamos|claro|maldita|basta|c[aá]llate|cuidado|dios|carajo|joder|para|oye|mira)\b"#
+    )
+    private static let ocrKoreanSevenStutterRegex = try? NSRegularExpression(
+        pattern: #"^7,\s*(?=[\uAC00-\uD7A3])"#
+    )
+    private static let ocrKoreanZeroStutterRegex = try? NSRegularExpression(
+        pattern: #"^0,\s*(?=[\uAC00-\uD7A3])"#
+    )
+    private static let ocrKoreanLeadingZeroWordRegex = try? NSRegularExpression(
+        pattern: #"^0([\uAC00-\uD7A3]{2,})"#
+    )
+    private static let ocrKoreanTrailingSevenEllipsisRegex = try? NSRegularExpression(
+        pattern: #"(?<=[\uAC00-\uD7A3])7(?=\.\.\.|…)"#
     )
     private static let openingPunctuationSpaceRegex = try? NSRegularExpression(pattern: #"([¿¡]) +"#)
     private static let separatedEllipsisRegex = try? NSRegularExpression(pattern: #"\. \. \."#)
@@ -456,8 +471,11 @@ enum ComicLanguageDetector {
         return result
     }
 
-    /// Normalizes all-caps Spanish comic text to sentence case and repairs common OCR slips for translation while leaving other languages unchanged.
+    /// Normalizes comic text and repairs high-precision Korean/Spanish OCR artifacts for translation.
     static func normalizeForTranslation(_ text: String, language: ComicSourceLanguage) -> String {
+        if language == .korean {
+            return repairKoreanOCRArtifacts(text)
+        }
         guard language == .spanish else { return text }
 
         var output = text
@@ -542,6 +560,52 @@ enum ComicLanguageDetector {
             }
         }
 
+        if let ocrSpanishDoubleBangIRegex {
+            let nsString = repaired as NSString
+            let matches = ocrSpanishDoubleBangIRegex.matches(
+                in: repaired,
+                range: NSRange(location: 0, length: nsString.length)
+            )
+            if !matches.isEmpty {
+                let mutable = NSMutableString(string: repaired)
+                for match in matches.reversed() {
+                    let wordRange = match.range(at: 1)
+                    guard wordRange.location != NSNotFound else { continue }
+                    let rawWord = nsString.substring(with: wordRange)
+                    let fixedWord: String
+                    if rawWord.lowercased() == "si" || rawWord.lowercased() == "sí" {
+                        fixedWord = "Sí"
+                    } else if let first = rawWord.first {
+                        fixedWord = String(first).uppercased(with: Locale(identifier: "es")) + rawWord.dropFirst()
+                    } else {
+                        fixedWord = rawWord
+                    }
+                    mutable.replaceCharacters(in: match.range, with: "¡\(fixedWord)")
+                }
+                repaired = String(mutable)
+            }
+        }
+
+        return repaired
+    }
+
+    private static func repairKoreanOCRArtifacts(_ text: String) -> String {
+        var repaired = replacingMatches(of: ocrKoreanSevenStutterRegex, in: text, with: "그, ")
+        repaired = replacingMatches(of: ocrKoreanZeroStutterRegex, in: repaired, with: "어, ")
+        repaired = replacingMatches(of: ocrKoreanTrailingSevenEllipsisRegex, in: repaired, with: "고")
+
+        if let ocrKoreanLeadingZeroWordRegex {
+            let nsString = repaired as NSString
+            let range = NSRange(location: 0, length: nsString.length)
+            if let match = ocrKoreanLeadingZeroWordRegex.firstMatch(in: repaired, range: range),
+               match.range(at: 1).location != NSNotFound
+            {
+                let hangulWord = nsString.substring(with: match.range(at: 1))
+                if let firstChar = hangulWord.first, !validKoreanCounters.contains(firstChar) {
+                    repaired = (repaired as NSString).replacingCharacters(in: match.range, with: hangulWord)
+                }
+            }
+        }
         return repaired
     }
 

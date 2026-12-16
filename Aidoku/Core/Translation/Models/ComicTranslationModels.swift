@@ -227,25 +227,48 @@ struct PageTranslationResult: Codable, Equatable, Sendable {
     let createdAt: Date
 }
 
+struct BilingualContextPair: Codable, Equatable, Sendable {
+    let source: String
+    let translated: String
+}
+
 struct PageTranslationContext: Sendable {
     let pageIdentifier: String
     let chapterIdentifier: String?
     let chapterLanguage: String?
     let previousBubbles: [String]
     let readingRightToLeft: Bool
+    let mangaIdentifier: String?
+    let mangaTitle: String?
+    let mangaGenres: [String]
+    let glossaryTerms: [String]
+    let previousPairs: [BilingualContextPair]
+    let nextBubbles: [String]
 
     init(
         pageIdentifier: String,
         chapterIdentifier: String? = nil,
         chapterLanguage: String? = nil,
         previousBubbles: [String] = [],
-        readingRightToLeft: Bool = false
+        readingRightToLeft: Bool = false,
+        mangaIdentifier: String? = nil,
+        mangaTitle: String? = nil,
+        mangaGenres: [String] = [],
+        glossaryTerms: [String] = [],
+        previousPairs: [BilingualContextPair] = [],
+        nextBubbles: [String] = []
     ) {
         self.pageIdentifier = pageIdentifier
         self.chapterIdentifier = chapterIdentifier
         self.chapterLanguage = chapterLanguage
         self.previousBubbles = previousBubbles
         self.readingRightToLeft = readingRightToLeft
+        self.mangaIdentifier = mangaIdentifier
+        self.mangaTitle = mangaTitle
+        self.mangaGenres = mangaGenres
+        self.glossaryTerms = glossaryTerms
+        self.previousPairs = previousPairs
+        self.nextBubbles = nextBubbles
     }
 }
 

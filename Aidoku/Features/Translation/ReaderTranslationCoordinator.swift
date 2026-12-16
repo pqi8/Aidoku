@@ -812,6 +812,12 @@ private extension ReaderTranslationCoordinator {
         )
         Task {
             await TranslationTelemetryLogger.shared.registerChapterMetadata(metadata, forChapterKey: chapterKey)
+            await ComicTranslationService.shared.registerSeriesMetadata(
+                forChapterKey: chapterKey,
+                mangaIdentifier: owner.manga.key,
+                mangaTitle: owner.manga.title,
+                mangaGenres: owner.manga.tags ?? []
+            )
         }
     }
 

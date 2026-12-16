@@ -170,6 +170,7 @@ final class ChapterTranslationRunner {
         publishProgress(completed: completedIndices.count, total: imagePages.count, isRunning: true)
 
         var consecutiveFailures = 0
+        var pendingPolishPageIds: [String] = []
 
         while !Task.isCancelled, activeRunKey == runKey {
             guard let nextIndex = Self.nextPageIndex(
@@ -193,8 +194,10 @@ final class ChapterTranslationRunner {
             }
 
             let page = imagePages[nextIndex]
+            let nextSequentialPage = (nextIndex + 1 < imagePages.count) ? imagePages[nextIndex + 1] : nil
             let outcome = await processPage(
                 page,
+                nextSequentialPage: nextSequentialPage,
                 chapterIdentifier: chapterIdentifier,
                 chapterLanguage: chapterLanguage,
                 readingRightToLeft: readingRightToLeft,
@@ -210,6 +213,18 @@ final class ChapterTranslationRunner {
                     consecutiveFailures = 0
                     completedIndices.insert(nextIndex)
                     publishProgress(completed: completedIndices.count, total: imagePages.count, isRunning: true)
+                    if mode == .localLLM, AppSettings.translation.localModel.get().usesRichV6Prompts {
+                        pendingPolishPageIds.append(page.comicTranslationIdentifier())
+                        if pendingPolishPageIds.count >= 3 {
+                            let windowIds = pendingPolishPageIds
+                            pendingPolishPageIds.removeAll(keepingCapacity: true)
+                            _ = await ComicTranslationService.shared.polishCachedChapterScene(
+                                pageIdentifiers: windowIds,
+                                chapterKey: chapterIdentifier,
+                                mode: mode
+                            )
+                        }
+                    }
                 case .cancelled:
                     return
                 case let .blocking(state):
@@ -230,6 +245,16 @@ final class ChapterTranslationRunner {
             }
         }
 
+        if !Task.isCancelled, activeRunKey == runKey, pendingPolishPageIds.count >= 2,
+           mode == .localLLM, AppSettings.translation.localModel.get().usesRichV6Prompts
+        {
+            _ = await ComicTranslationService.shared.polishCachedChapterScene(
+                pageIdentifiers: pendingPolishPageIds,
+                chapterKey: chapterIdentifier,
+                mode: mode
+            )
+        }
+
         guard !Task.isCancelled, activeRunKey == runKey else { return }
         isCompletedForActiveRun = completedIndices.count == imagePages.count
         publishProgress(completed: completedIndices.count, total: imagePages.count, isRunning: false)
@@ -246,6 +271,7 @@ final class ChapterTranslationRunner {
     // swiftlint:disable:next function_parameter_count
     private func processPage(
         _ page: Page,
+        nextSequentialPage: Page? = nil,
         chapterIdentifier: String,
         chapterLanguage: String?,
         readingRightToLeft: Bool,
@@ -257,11 +283,31 @@ final class ChapterTranslationRunner {
             return Task.isCancelled ? .cancelled : .succeeded
         }
 
+        var nextBubbles: [String] = []
+        if mode == .localLLM,
+           AppSettings.translation.localModel.get().usesRichV6Prompts,
+           let nextSequentialPage,
+           let nextImage = await loadImage(
+               for: nextSequentialPage,
+               source: source,
+               temporaryPageStore: temporaryPageStore
+           )
+        {
+            nextBubbles = await ComicTranslationService.shared.preExtractLookahead(
+                image: nextImage,
+                pageIdentifier: nextSequentialPage.comicTranslationIdentifier(fallbackImage: nextImage),
+                chapterIdentifier: chapterIdentifier,
+                chapterLanguage: nextSequentialPage.language ?? chapterLanguage,
+                readingRightToLeft: readingRightToLeft
+            )
+        }
+
         let context = PageTranslationContext(
             pageIdentifier: page.comicTranslationIdentifier(fallbackImage: image),
             chapterIdentifier: chapterIdentifier,
             chapterLanguage: page.language ?? chapterLanguage,
-            readingRightToLeft: readingRightToLeft
+            readingRightToLeft: readingRightToLeft,
+            nextBubbles: nextBubbles
         )
 
         do {

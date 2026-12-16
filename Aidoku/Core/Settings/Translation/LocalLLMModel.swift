@@ -134,4 +134,8 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
             case .hyMT2_1_8B_Q4: .hyMT2
         }
     }
+
+    var usesRichV6Prompts: Bool {
+        false
+    }
 }

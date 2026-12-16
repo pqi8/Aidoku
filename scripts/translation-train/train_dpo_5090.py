@@ -44,7 +44,11 @@ from train_translator_5090 import (
     LORA_TARGETS,
     NEEDS_BOS_ARCHS,
     QWEN35_TEXT_LORA_REGEX,
+    checkpoint_signature,
+    completion_loss,
     get_peak_rss_gb,
+    restore_training_state,
+    save_training_state,
     verify_eos_tokenization,
 )
 
@@ -91,8 +95,19 @@ def load_dpo_items(
                 continue
             if chosen_targets == rejected_targets:
                 continue
-            p_c, a_c = render_chat_pair(arch, src_bubbles, prev_lines, chosen_targets, src_lang=src_lang)
-            p_r, a_r = render_chat_pair(arch, src_bubbles, prev_lines, rejected_targets, src_lang=src_lang)
+            raw_prev_pairs = r.get("prev_pairs") or []
+            prev_pairs = [(p[0], p[1]) for p in raw_prev_pairs if isinstance(p, (list, tuple)) and len(p) == 2]
+            extra_kw = dict(
+                task=r.get("task", "standard"),
+                title=r.get("title", ""),
+                genres=r.get("genres") or [],
+                glossary=r.get("glossary") or [],
+                prev_pairs=prev_pairs,
+                next_bubbles=r.get("next_bubbles") or [],
+                draft_en=r.get("draft_en"),
+            )
+            p_c, a_c = render_chat_pair(arch, src_bubbles, prev_lines, chosen_targets, src_lang=src_lang, **extra_kw)
+            p_r, a_r = render_chat_pair(arch, src_bubbles, prev_lines, rejected_targets, src_lang=src_lang, **extra_kw)
             assert p_c == p_r
             p_ids = tok.encode(p_c, add_special_tokens=False)
             if arch in NEEDS_BOS_ARCHS and tok.bos_token_id is not None:
@@ -119,6 +134,9 @@ def load_dpo_items(
 def seq_logp_and_nll(model, ids: list[int], labels: list[int], device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     inp = torch.tensor([ids], dtype=torch.long, device=device)
     lbs = torch.tensor([labels], dtype=torch.long, device=device)
+    if model.config.model_type == "gemma4":
+        nll = completion_loss(model, inp, None, lbs, reduction="sum")
+        return -nll, nll / (lbs[:, 1:] != -100).sum().clamp(min=1)
     out = model(input_ids=inp)
     logits = out.logits[:, :-1, :].float()
     shift_lbs = lbs[:, 1:]
@@ -175,6 +193,9 @@ def main() -> None:
     ap.add_argument("--alpha", type=int, default=32)
     ap.add_argument("--max-seq-len", type=int, default=1024)
     ap.add_argument("--max-steps", type=int, default=0)
+    ap.add_argument("--max-val-rows", type=int, default=0)
+    ap.add_argument("--save-every-steps", type=int, default=25)
+    ap.add_argument("--resume", action="store_true", help="Save and resume full state at optimizer boundaries.")
     ap.add_argument("--skip-merge", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
@@ -191,6 +212,8 @@ def main() -> None:
         verify_eos_tokenization(tok, args.arch)
         train_items = load_dpo_items(args.train, tok, args.arch, args.max_seq_len)
         val_items = load_dpo_items(args.valid, tok, args.arch, args.max_seq_len)
+        if args.max_val_rows > 0:
+            val_items = val_items[:args.max_val_rows]
         assert train_items and val_items, f"Empty DPO splits: train={len(train_items)}, val={len(val_items)}"
         print(f"[dpo] Loaded train={len(train_items)}, val={len(val_items)}", flush=True)
 
@@ -210,6 +233,7 @@ def main() -> None:
                 args.model,
                 dtype=compute_dtype,
                 device_map="cuda:0",
+                use_kernels=False,
                 low_cpu_mem_usage=True,
             )
         else:
@@ -245,17 +269,6 @@ def main() -> None:
         )
         model.print_trainable_parameters()
 
-        # Precompute reference logprobs once with adapter disabled (exact & ~2x faster per step!)
-        print("[dpo] Precomputing reference logprobs...", flush=True)
-        model.eval()
-        with torch.no_grad(), model.disable_adapter():
-            for it in train_items:
-                rc, _ = seq_logp_and_nll(model, it["chosen_ids"], it["chosen_labels"], device)
-                rr, _ = seq_logp_and_nll(model, it["rejected_ids"], it["rejected_labels"], device)
-                it["ref_c"] = float(rc.item())
-                it["ref_r"] = float(rr.item())
-        model.train()
-
         rng = random.Random(args.seed)
         schedule: list[dict[str, Any]] = []
         total_examples = max(1, int(round(len(train_items) * args.epochs)))
@@ -274,23 +287,47 @@ def main() -> None:
             optimizer, num_warmup_steps=max(2, total_opt_steps // 10), num_training_steps=total_opt_steps
         )
 
-        init_vloss, init_acc = eval_dpo(model, val_items, args.beta, device)
-        print(f"[dpo] step=0/{total_opt_steps} init_val_loss={init_vloss:.4f} val_pref_acc={init_acc:.1f}%", flush=True)
-
         lora_dir = args.out_dir / "lora_best"
         lora_dir.mkdir(parents=True, exist_ok=True)
-        best_vloss = init_vloss
-        best_step = 0
-        best_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
-        val_history = [{"opt_step": 0, "val_loss": round(init_vloss, 5), "val_pref_acc": round(init_acc, 2)}]
+        state_file = args.out_dir / "training_state.pt"
+        signature = checkpoint_signature(args) if args.resume else None
+        if args.resume and state_file.exists():
+            opt_step, val_history, best_step, best_sd = restore_training_state(
+                state_file, signature, model, optimizer, scheduler
+            )
+            init_vloss = val_history[0]["val_loss"]
+            best_vloss = min(row["val_loss"] for row in val_history)
+        else:
+            init_vloss, init_acc = eval_dpo(model, val_items, args.beta, device)
+            print(f"[dpo] step=0/{total_opt_steps} init_val_loss={init_vloss:.4f} val_pref_acc={init_acc:.1f}%", flush=True)
+            best_vloss = init_vloss
+            opt_step = best_step = 0
+            best_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+            val_history = [{"opt_step": 0, "val_loss": init_vloss, "val_pref_acc": round(init_acc, 2)}]
+            model.save_pretrained(str(lora_dir))
+
+        # A pilot or restart only needs reference scores for its remaining examples.
+        offset = opt_step * args.grad_accum
+        remaining = schedule[offset:]
+        print(f"[dpo] Computing references for {len(remaining)} scheduled examples...", flush=True)
+        model.eval()
+        with torch.no_grad(), model.disable_adapter():
+            for i, it in enumerate(remaining, 1):
+                if "ref_c" not in it:
+                    rc, _ = seq_logp_and_nll(model, it["chosen_ids"], it["chosen_labels"], device)
+                    rr, _ = seq_logp_and_nll(model, it["rejected_ids"], it["rejected_labels"], device)
+                    it["ref_c"] = float(rc.item())
+                    it["ref_r"] = float(rr.item())
+                if i % 100 == 0:
+                    print(f"[dpo] Reference scores {i}/{len(remaining)}", flush=True)
+        model.train()
 
         eval_every = max(1, total_opt_steps // 3)
         optimizer.zero_grad(set_to_none=True)
-        opt_step = 0
         acc_loss = 0.0
         acc_n = 0
 
-        for idx, it in enumerate(schedule):
+        for idx, it in enumerate(remaining, start=offset):
             pi_c, nll_c = seq_logp_and_nll(model, it["chosen_ids"], it["chosen_labels"], device)
             pi_r, _ = seq_logp_and_nll(model, it["rejected_ids"], it["rejected_labels"], device)
             margin = (pi_c - it["ref_c"]) - (pi_r - it["ref_r"])
@@ -316,9 +353,10 @@ def main() -> None:
                     )
                     acc_loss = 0.0
                     acc_n = 0
-                if opt_step % eval_every == 0 or opt_step == total_opt_steps:
+                evaluated = opt_step % eval_every == 0 or opt_step == total_opt_steps
+                if evaluated:
                     vl, va = eval_dpo(model, val_items, args.beta, device)
-                    val_history.append({"opt_step": opt_step, "val_loss": round(vl, 5), "val_pref_acc": round(va, 2)})
+                    val_history.append({"opt_step": opt_step, "val_loss": vl, "val_pref_acc": round(va, 2)})
                     mark = ""
                     if vl < best_vloss:
                         best_vloss = vl
@@ -327,6 +365,11 @@ def main() -> None:
                         model.save_pretrained(str(lora_dir))
                         mark = " [NEW BEST -> DISK]"
                     print(f"  [val {opt_step}/{total_opt_steps}] val_loss={vl:.4f} val_pref_acc={va:.1f}%{mark}", flush=True)
+                periodic = args.save_every_steps > 0 and opt_step % args.save_every_steps == 0
+                if args.resume and (periodic or evaluated):
+                    save_training_state(state_file, signature, model, optimizer, scheduler, opt_step, val_history, best_step, best_sd)
+                elif periodic:
+                    model.save_pretrained(str(args.out_dir / "ckpt_latest"))
 
         set_peft_model_state_dict(model, best_sd)
         del optimizer, scheduler, best_sd
@@ -354,6 +397,7 @@ def main() -> None:
             "base_model": args.model,
             "train_pairs": len(train_items),
             "val_pairs": len(val_items),
+            "total_opt_steps": total_opt_steps,
             "best_step": best_step,
             "init_val_loss": round(init_vloss, 5),
             "best_val_loss": round(best_vloss, 5),

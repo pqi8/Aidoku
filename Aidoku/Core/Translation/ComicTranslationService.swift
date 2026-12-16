@@ -15,11 +15,22 @@ import FoundationModels
 actor ComicTranslationService {
     static let shared = ComicTranslationService()
 
+    struct ChapterSeriesMetadata: Sendable {
+        let mangaIdentifier: String?
+        let mangaTitle: String?
+        let mangaGenres: [String]
+    }
+
     private static let maxChapterHistoryEntries = 12
     private static let maxChapterHistoryLines = 5
+    private static let maxChapterHistoryPairs = 20
+    private static let maxPreExtractedOCREntries = 6
+    private static let maxPolishWindowBubbles = 14
+    private static let maxPolishWindowChars = 2400
 
     private let cache: ComicTranslationCache
     private let languageLock: ComicChapterLanguageLock
+    private let seriesGlossary: ComicSeriesGlossary
     private let telemetryLogger: TranslationTelemetryLogger?
     private let llmAvailabilityProvider: @Sendable () -> Bool
     private let primaryEngineBuilder: (@Sendable (TranslationEngineMode) -> (
@@ -28,11 +39,16 @@ actor ComicTranslationService {
     ))?
 
     private var chapterHistory: [String: [String]] = [:]
+    private var chapterPairHistory: [String: [BilingualContextPair]] = [:]
     private var chapterHistoryOrder: [String] = []
+    private var chapterSeriesMetadata: [String: ChapterSeriesMetadata] = [:]
+    private var preExtractedOCR: [String: KoreanComicOCR.ExtractedPage] = [:]
+    private var preExtractedOCROrder: [String] = []
 
     init(
         cache: ComicTranslationCache = .shared,
         languageLock: ComicChapterLanguageLock = .shared,
+        seriesGlossary: ComicSeriesGlossary = .shared,
         telemetryLogger: TranslationTelemetryLogger? = .shared,
         llmAvailabilityProvider: (@Sendable () -> Bool)? = nil,
         primaryEngineBuilder: (@Sendable (TranslationEngineMode) -> (
@@ -42,9 +58,58 @@ actor ComicTranslationService {
     ) {
         self.cache = cache
         self.languageLock = languageLock
+        self.seriesGlossary = seriesGlossary
         self.telemetryLogger = telemetryLogger
         self.llmAvailabilityProvider = llmAvailabilityProvider ?? { Self.defaultIsLLMAvailable() }
         self.primaryEngineBuilder = primaryEngineBuilder
+    }
+
+    func registerSeriesMetadata(
+        forChapterKey chapterKey: String,
+        mangaIdentifier: String?,
+        mangaTitle: String?,
+        mangaGenres: [String]
+    ) {
+        let trimmed = chapterKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        chapterSeriesMetadata[trimmed] = ChapterSeriesMetadata(
+            mangaIdentifier: mangaIdentifier,
+            mangaTitle: mangaTitle,
+            mangaGenres: mangaGenres
+        )
+    }
+
+    /// Pre-extracts OCR bubbles for the upcoming page so the current page gets cross-page lookahead
+    /// with zero duplicate OCR work when the upcoming page is translated next.
+    func preExtractLookahead(
+        image: UIImage,
+        pageIdentifier: String,
+        chapterIdentifier: String?,
+        chapterLanguage: String?,
+        readingRightToLeft: Bool
+    ) async -> [String] {
+        let chapterKey = chapterIdentifier ?? Self.deriveChapterKey(from: pageIdentifier)
+        let extracted: KoreanComicOCR.ExtractedPage
+        if let cached = preExtractedOCR[pageIdentifier] {
+            extracted = cached
+        } else {
+            let hint = await languageLock.effectiveLanguageHint(
+                for: chapterKey,
+                explicitChapterLanguage: chapterLanguage
+            )
+            guard let fresh = try? await KoreanComicOCR.extractPage(
+                from: image,
+                chapterLanguageHint: hint,
+                readingRightToLeft: readingRightToLeft
+            ) else {
+                return []
+            }
+            storePreExtractedOCR(fresh, forKey: pageIdentifier)
+            extracted = fresh
+        }
+        return extracted.bubbles.prefix(2).map { bubble in
+            ComicLanguageDetector.normalizeForTranslation(bubble.text, language: bubble.sourceLanguage)
+        }
     }
 
     static func deriveChapterKey(from pageIdentifier: String) -> String {
@@ -80,6 +145,7 @@ actor ComicTranslationService {
             return
         }
         chapterHistory.removeValue(forKey: trimmed)
+        chapterPairHistory.removeValue(forKey: trimmed)
         chapterHistoryOrder.removeAll { $0 == trimmed }
     }
 
@@ -103,7 +169,11 @@ actor ComicTranslationService {
         )
 
         if !forceRefresh, let cached = await cache.result(forKey: primaryKey) {
-            recordChapterHistory(for: chapterKey, lines: cached.bubbles.map(\.translatedText))
+            recordChapterHistory(
+                for: chapterKey,
+                lines: cached.bubbles.map(\.translatedText),
+                pairs: cached.bubbles.map { BilingualContextPair(source: $0.originalText, translated: $0.translatedText) }
+            )
             return cached
         }
 
@@ -112,11 +182,16 @@ actor ComicTranslationService {
             for: chapterKey,
             explicitChapterLanguage: context.chapterLanguage
         )
-        let extracted = try await KoreanComicOCR.extractPage(
-            from: image,
-            chapterLanguageHint: effectiveLanguageHint,
-            readingRightToLeft: context.readingRightToLeft
-        )
+        let extracted: KoreanComicOCR.ExtractedPage
+        if !forceRefresh, let cachedOCR = consumePreExtractedOCR(forKey: context.pageIdentifier) {
+            extracted = cachedOCR
+        } else {
+            extracted = try await KoreanComicOCR.extractPage(
+                from: image,
+                chapterLanguageHint: effectiveLanguageHint,
+                readingRightToLeft: context.readingRightToLeft
+            )
+        }
         try Task.checkCancellation()
 
         await languageLock.recordDetection(
@@ -139,13 +214,29 @@ actor ComicTranslationService {
         }
 
         let recentHistory = recentLines(forChapterKey: chapterKey)
+        let recentPairs = recentBilingualPairs(forChapterKey: chapterKey)
         let previousLines = context.previousBubbles.isEmpty ? recentHistory : context.previousBubbles
+        let previousPairs = context.previousPairs.isEmpty ? recentPairs : context.previousPairs
+        let registeredMeta = chapterSeriesMetadata[chapterKey]
+        let resolvedMangaId = context.mangaIdentifier ?? registeredMeta?.mangaIdentifier ?? chapterKey
+        let resolvedTitle = context.mangaTitle ?? registeredMeta?.mangaTitle
+        let resolvedGenres = context.mangaGenres.isEmpty ? (registeredMeta?.mangaGenres ?? []) : context.mangaGenres
+        let glossaryTerms = context.glossaryTerms.isEmpty
+            ? await seriesGlossary.terms(forSeriesKey: resolvedMangaId)
+            : context.glossaryTerms
+
         let enrichedContext = PageTranslationContext(
             pageIdentifier: context.pageIdentifier,
             chapterIdentifier: chapterKey,
             chapterLanguage: effectiveLanguageHint,
             previousBubbles: previousLines,
-            readingRightToLeft: context.readingRightToLeft
+            readingRightToLeft: context.readingRightToLeft,
+            mangaIdentifier: resolvedMangaId,
+            mangaTitle: resolvedTitle,
+            mangaGenres: resolvedGenres,
+            glossaryTerms: glossaryTerms,
+            previousPairs: previousPairs,
+            nextBubbles: context.nextBubbles
         )
 
         let groupedByLanguage = Dictionary(grouping: extracted.bubbles, by: \.sourceLanguage)
@@ -232,7 +323,18 @@ actor ComicTranslationService {
             bubbles: translatedBubbles,
             createdAt: Date()
         )
-        recordChapterHistory(for: chapterKey, lines: translatedBubbles.map(\.translatedText))
+        let bilingualPairs = translatedBubbles.map { bubble in
+            BilingualContextPair(source: bubble.originalText, translated: bubble.translatedText)
+        }
+        recordChapterHistory(
+            for: chapterKey,
+            lines: translatedBubbles.map(\.translatedText),
+            pairs: bilingualPairs
+        )
+        await seriesGlossary.recordTranslatedLines(
+            translatedBubbles.map(\.translatedText),
+            forSeriesKey: resolvedMangaId
+        )
         await cache.store(result)
 
         if let telemetryLogger, !translatedBubbles.isEmpty {
@@ -378,13 +480,170 @@ actor ComicTranslationService {
         }
     }
 
+    /// Runs trained v6 Pass-2 scene localization polishing across a contiguous batch of cached pages,
+    /// atomically upgrading cached results when the editor improves dialogue flow or cross-page splits.
+    func polishCachedChapterScene(
+        pageIdentifiers: [String],
+        chapterKey: String,
+        mode: TranslationEngineMode
+    ) async -> Int {
+        guard mode == .localLLM, !pageIdentifiers.isEmpty else { return 0 }
+        let localModel = AppSettings.translation.localModel.get()
+        guard localModel.usesRichV6Prompts, LlamaCPPModelManager.isDownloaded(localModel) else {
+            return 0
+        }
+
+        let userOverrideLanguage = await languageLock.userOverride(for: chapterKey)
+        let cacheSourceLanguage = userOverrideLanguage?.rawValue ?? "auto"
+        let (primary, _) = resolveEngines(for: mode)
+
+        var loadedPages: [(pageId: String, result: PageTranslationResult)] = []
+        var flatSources: [String] = []
+        var flatDrafts: [String] = []
+        var windowRawPairs: [BilingualContextPair] = []
+        var totalChars = 0
+        var dominantLang: ComicSourceLanguage?
+
+        for pageId in pageIdentifiers {
+            let key = ComicTranslationCache.makeCacheKey(
+                pageIdentifier: pageId,
+                engineId: primary.id,
+                sourceLanguage: cacheSourceLanguage
+            )
+            guard let cached = await cache.result(forKey: key), !cached.bubbles.isEmpty else { continue }
+            guard let lang = ComicSourceLanguage(rawValue: cached.sourceLanguage),
+                  lang == .korean || lang == .spanish
+            else {
+                continue
+            }
+            if let existing = dominantLang, existing != lang {
+                continue
+            }
+            let pageSources = cached.bubbles.map {
+                ComicLanguageDetector.normalizeForTranslation($0.originalText, language: lang)
+            }
+            let pageDrafts = cached.bubbles.map(\.translatedText)
+            let pageChars = zip(pageSources, pageDrafts).reduce(0) { $0 + $1.0.count + $1.1.count }
+            if !loadedPages.isEmpty,
+               (flatSources.count + pageSources.count > Self.maxPolishWindowBubbles
+                   || totalChars + pageChars > Self.maxPolishWindowChars)
+            {
+                break
+            }
+            dominantLang = lang
+            loadedPages.append((pageId, cached))
+            flatSources.append(contentsOf: pageSources)
+            flatDrafts.append(contentsOf: pageDrafts)
+            windowRawPairs.append(contentsOf: cached.bubbles.map {
+                BilingualContextPair(source: $0.originalText, translated: $0.translatedText)
+            })
+            totalChars += pageChars
+        }
+
+        guard let sourceLanguage = dominantLang,
+              flatSources.count >= 4,
+              flatSources.count <= Self.maxPolishWindowBubbles,
+              totalChars <= Self.maxPolishWindowChars
+        else {
+            return 0
+        }
+
+        let meta = chapterSeriesMetadata[chapterKey]
+        let seriesKey = meta?.mangaIdentifier ?? chapterKey
+        let glossary = await seriesGlossary.terms(forSeriesKey: seriesKey)
+        let priorScenePairs = Array(
+            recentBilingualPairs(forChapterKey: chapterKey)
+                .filter { !windowRawPairs.contains($0) }
+                .suffix(6)
+        )
+        let engine = LlamaCPPTranslationEngine(model: localModel)
+
+        guard let polished = try? await engine.polishScene(
+            sourceTexts: flatSources,
+            draftTranslations: flatDrafts,
+            sourceLanguage: sourceLanguage,
+            previousPairs: priorScenePairs,
+            mangaTitle: meta?.mangaTitle,
+            mangaGenres: meta?.mangaGenres ?? [],
+            glossaryTerms: glossary
+        ), polished.count == flatSources.count else {
+            return 0
+        }
+
+        var cursor = 0
+        var updatedCount = 0
+        for entry in loadedPages {
+            let count = entry.result.bubbles.count
+            let newTexts = Array(polished[cursor..<(cursor + count)])
+            cursor += count
+
+            var changed = false
+            let newBubbles = zip(entry.result.bubbles, newTexts).map { oldBubble, newText -> TranslatedBubble in
+                if newText != oldBubble.translatedText {
+                    changed = true
+                }
+                return TranslatedBubble(
+                    id: oldBubble.id,
+                    originalText: oldBubble.originalText,
+                    translatedText: newText,
+                    normalizedRect: oldBubble.normalizedRect,
+                    backgroundColor: oldBubble.backgroundColor,
+                    textColor: oldBubble.textColor,
+                    isArtworkBackdrop: oldBubble.isArtworkBackdrop
+                )
+            }
+            if changed {
+                let updated = PageTranslationResult(
+                    cacheKey: entry.result.cacheKey,
+                    engineId: entry.result.engineId,
+                    sourceLanguage: entry.result.sourceLanguage,
+                    targetLanguage: entry.result.targetLanguage,
+                    bubbles: newBubbles,
+                    createdAt: Date()
+                )
+                await cache.store(updated)
+                updatedCount += 1
+            }
+        }
+
+        if updatedCount > 0 {
+            await seriesGlossary.recordTranslatedLines(polished, forSeriesKey: seriesKey)
+        }
+        return updatedCount
+    }
+
+    private func storePreExtractedOCR(_ page: KoreanComicOCR.ExtractedPage, forKey key: String) {
+        preExtractedOCR[key] = page
+        preExtractedOCROrder.removeAll { $0 == key }
+        preExtractedOCROrder.append(key)
+        while preExtractedOCROrder.count > Self.maxPreExtractedOCREntries, !preExtractedOCROrder.isEmpty {
+            let evicted = preExtractedOCROrder.removeFirst()
+            preExtractedOCR.removeValue(forKey: evicted)
+        }
+    }
+
+    private func consumePreExtractedOCR(forKey key: String) -> KoreanComicOCR.ExtractedPage? {
+        preExtractedOCROrder.removeAll { $0 == key }
+        return preExtractedOCR.removeValue(forKey: key)
+    }
+
     private func recentLines(forChapterKey chapterKey: String) -> [String] {
         guard !chapterKey.isEmpty, let lines = chapterHistory[chapterKey] else { return [] }
         touchChapterHistoryKey(chapterKey)
         return lines
     }
 
-    private func recordChapterHistory(for chapterKey: String, lines: [String]) {
+    private func recentBilingualPairs(forChapterKey chapterKey: String) -> [BilingualContextPair] {
+        guard !chapterKey.isEmpty, let pairs = chapterPairHistory[chapterKey] else { return [] }
+        touchChapterHistoryKey(chapterKey)
+        return pairs
+    }
+
+    private func recordChapterHistory(
+        for chapterKey: String,
+        lines: [String],
+        pairs: [BilingualContextPair] = []
+    ) {
         guard !chapterKey.isEmpty else { return }
         let cleaned = lines
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -393,11 +652,23 @@ actor ComicTranslationService {
 
         let combined = (chapterHistory[chapterKey] ?? []) + cleaned
         chapterHistory[chapterKey] = Array(combined.suffix(Self.maxChapterHistoryLines))
+
+        if !pairs.isEmpty {
+            let cleanedPairs = pairs.filter {
+                !$0.source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && !$0.translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            if !cleanedPairs.isEmpty {
+                let combinedPairs = (chapterPairHistory[chapterKey] ?? []) + cleanedPairs
+                chapterPairHistory[chapterKey] = Array(combinedPairs.suffix(Self.maxChapterHistoryPairs))
+            }
+        }
         touchChapterHistoryKey(chapterKey)
 
         while chapterHistoryOrder.count > Self.maxChapterHistoryEntries && !chapterHistoryOrder.isEmpty {
             let evicted = chapterHistoryOrder.removeFirst()
             chapterHistory.removeValue(forKey: evicted)
+            chapterPairHistory.removeValue(forKey: evicted)
         }
     }
 

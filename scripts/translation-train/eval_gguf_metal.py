@@ -17,10 +17,12 @@ import json
 import math
 import random
 import re
+import socket
 import subprocess
 import sys
 import time
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -151,6 +153,44 @@ def query_llama_server(port: int, prompt: str, max_tokens: int) -> tuple[str, in
     return str(d.get("content") or "").strip(), dt_ms
 
 
+@contextmanager
+def metal_server(llama_server: Path, gguf_path: Path, port: int, *, gemma4: bool):
+    """Run one isolated slot with Aidoku's context size and Gemma per-layer embedding policy."""
+    if not gguf_path.is_file():
+        raise FileNotFoundError(gguf_path)
+    # Never score another model that happened to be listening on our port.
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", port))
+    args = [
+        str(llama_server), "-m", str(gguf_path), "--host", "127.0.0.1", "--port", str(port),
+        "-c", "2048", "-b", "512", "-np", "1", "-ngl", "99", "--no-context-shift",
+        "--log-disable",
+    ]
+    if gemma4:
+        args.extend(["--lazy-mode", "on"])
+    srv = subprocess.Popen(args, stdout=subprocess.DEVNULL)
+    try:
+        for _ in range(120):
+            if srv.poll() is not None:
+                raise RuntimeError(f"llama-server exited with {srv.returncode} for {gguf_path}")
+            try:
+                with _NO_PROXY_OPENER.open(f"http://127.0.0.1:{port}/health", timeout=1) as res:
+                    if res.status == 200:
+                        break
+            except OSError:
+                time.sleep(0.5)
+        else:
+            raise RuntimeError(f"llama-server failed to start for {gguf_path}")
+        yield
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+            srv.wait()
+
+
 def run_eval_model(
     label: str,
     gguf_path: Path,
@@ -161,21 +201,7 @@ def run_eval_model(
     port: int,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    srv = subprocess.Popen(
-        [str(llama_server), "-m", str(gguf_path), "--host", "127.0.0.1", "--port", str(port), "-c", "2048", "-ngl", "99", "--log-disable"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        for _ in range(90):
-            try:
-                if _NO_PROXY_OPENER.open(f"http://127.0.0.1:{port}/health", timeout=1).status == 200:
-                    break
-            except Exception:
-                time.sleep(0.5)
-        else:
-            raise RuntimeError(f"llama-server failed to start for {gguf_path}")
-
+    with metal_server(llama_server, gguf_path, port, gemma4=arch == "gemma4_local"):
         # Warmup call (1 prompt)
         warm_p, _ = render_chat_pair(arch, src_bubbles=["안녕"], src_lang="ko")
         _ = query_llama_server(port, warm_p, 32)
@@ -298,12 +324,6 @@ def run_eval_model(
             sb = [b for b in blind_rows if b["src_lang"] == lang]
             summary["by_lang"][lang] = _subset_metrics(sp, sb)
         return summary
-    finally:
-        srv.terminate()
-        try:
-            srv.wait(timeout=5)
-        except Exception:
-            srv.kill()
 
 
 def judge_pair(
@@ -363,15 +383,17 @@ def judge_pair(
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        winner = "tie"
+        winner = None
         reason = ""
+        if a_preds == b_preds:
+            return {"id": rid, "src_lang": b["src_lang"], "x_outcome": "tie", "reason": "Identical outputs"}
         for _ in range(3):
             try:
                 raw = json.loads(_NO_PROXY_OPENER.open(req, timeout=90).read().decode("utf-8"))["message"]["content"].strip()
                 i0, i1 = raw.find("{"), raw.rfind("}")
                 if i0 >= 0 and i1 > i0:
                     obj = json.loads(raw[i0 : i1 + 1])
-                    w = str(obj.get("winner", "tie")).strip().upper()
+                    w = str(obj.get("winner", "")).strip().upper()
                     if w in ("A", "B", "TIE"):
                         winner = w.lower()
                         reason = str(obj.get("reason", ""))
@@ -379,6 +401,8 @@ def judge_pair(
             except Exception:
                 time.sleep(0.3)
 
+        if winner is None:
+            raise RuntimeError(f"{judge_model} returned no valid judgment for {rid} after 3 attempts")
         # Convert back so outcome is relative to label_x vs label_y ("win" means label_x won!)
         if winner == "tie":
             x_outcome = "tie"
@@ -431,6 +455,10 @@ def main() -> None:
         if args.skip_existing and preds_file.exists():
             print(f"[{m['label']}] Using existing predictions at {preds_file}", flush=True)
             pred_rows = [json.loads(l) for l in preds_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+            if [r["id"] for r in pred_rows] != [b["id"] for b in blind_rows] or any(
+                len(r["preds"]) != len(b["en_targets"]) for r, b in zip(pred_rows, blind_rows)
+            ):
+                raise ValueError(f"Cached predictions do not match the evaluation rows: {preds_file}")
             def _recompute(sub_preds, sub_blind):
                 hyps = [p for r in sub_preds for p in r["preds"]]
                 refs = [t for b in sub_blind for t in b["en_targets"]]

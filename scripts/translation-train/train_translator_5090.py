@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import gc
+import hashlib
 import json
 import math
 import random
@@ -94,13 +95,78 @@ MULTIMODAL_TEXT_ARCHS = {"qwen35_local", "gemma4_local", "gemma3_local", "transl
 
 
 def get_peak_rss_gb() -> float | None:
-    """Return Linux process peak RSS (VmHWM) in GiB when available."""
+    """Return peak RSS in GiB on the Windows trainer or Linux."""
+    if sys.platform == "win32":
+        try:
+            import psutil
+            return round(psutil.Process().memory_info().peak_wset / (1024**3), 2)
+        except (ImportError, AttributeError, OSError):
+            return None
     status_path = Path("/proc/self/status")
     if status_path.exists():
         m = re.search(r"^VmHWM:\s+(\d+)\s+kB$", status_path.read_text(encoding="utf-8", errors="ignore"), re.M)
         if m:
             return round(int(m.group(1)) / (1024 * 1024), 2)
     return None
+
+
+def checkpoint_signature(args: argparse.Namespace) -> dict:
+    # The schedule is reconstructed from the seed, ordered data and batching options.
+    # Refuse to skip a prefix of a different schedule after a restart.
+    signature = {k: str(v) for k, v in vars(args).items() if k not in {
+        "resume", "force", "save_every_steps", "out_dir", "skip_merge", "train", "valid"
+    }}
+    for key in ("train", "valid"):
+        signature[key] = hashlib.sha256(getattr(args, key).read_bytes()).hexdigest()
+    return signature
+
+
+def save_training_state(path, signature, model, optimizer, scheduler, step, history, best_step, best_weights):
+    """Checkpoint only at an optimizer boundary. Interrupted writes leave the previous file intact."""
+    tmp = path.with_suffix(".tmp")
+    torch.save({
+        "signature": signature,
+        "step": step,
+        "adapter": get_peft_model_state_dict(model),
+        "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict(),
+        "rng": torch.get_rng_state(),
+        "cuda_rng": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
+        "history": history,
+        "best_step": best_step,
+        "best_weights": best_weights,
+    }, tmp)
+    tmp.replace(path)
+    print(f"[checkpoint] Saved optimizer step {step} to {path}", flush=True)
+
+
+def restore_training_state(path, signature, model, optimizer, scheduler):
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if state["signature"] != signature:
+        raise ValueError(f"Training data or configuration changed since {path}")
+    set_peft_model_state_dict(model, state["adapter"])
+    optimizer.load_state_dict(state["optimizer"])
+    scheduler.load_state_dict(state["scheduler"])
+    torch.set_rng_state(state["rng"])
+    if state["cuda_rng"] is not None:
+        torch.cuda.set_rng_state(state["cuda_rng"])
+    print(f"[checkpoint] Restored step {state['step']} from {path}", flush=True)
+    return state["step"], state["history"], state["best_step"], state["best_weights"]
+
+
+def completion_loss(model, inp, mask, labels, *, reduction="mean"):
+    """Project only the supervised suffix for Gemma 4's 262k-token vocabulary.
+
+    The token preceding the first target predicts that target. Keep it and
+    discard the last logit, which has no next token. Internal padding stays masked.
+    """
+    if model.config.model_type != "gemma4":
+        return model(input_ids=inp, attention_mask=mask, labels=labels).loss
+    start = int((labels[:, 1:] != -100).any(dim=0).int().argmax().item())
+    logits = model(input_ids=inp, attention_mask=mask, logits_to_keep=inp.shape[1] - start).logits
+    return torch.nn.functional.cross_entropy(
+        logits[:, :-1].float().flatten(0, 1), labels[:, start + 1:].reshape(-1), reduction=reduction
+    )
 
 
 @contextmanager
@@ -175,12 +241,21 @@ def load_tokenized_examples(
     for row in rows:
         src_lang = row.get("src_lang", "ko")
         src_bubbles = row.get("src_bubbles") or row["ko_bubbles"]
+        raw_prev_pairs = row.get("prev_pairs") or []
+        prev_pairs = [(p[0], p[1]) for p in raw_prev_pairs if isinstance(p, (list, tuple)) and len(p) == 2]
         prompt, completion = render_chat_pair(
             arch=arch,
             src_bubbles=src_bubbles,
             prev_lines=row.get("prev_lines") or [],
             en_targets=row["en_targets"],
             src_lang=src_lang,
+            task=row.get("task", "standard"),
+            title=row.get("title", ""),
+            genres=row.get("genres") or [],
+            glossary=row.get("glossary") or [],
+            prev_pairs=prev_pairs,
+            next_bubbles=row.get("next_bubbles") or [],
+            draft_en=row.get("draft_en"),
         )
         p_ids = tok.encode(prompt, add_special_tokens=False)
         if arch in NEEDS_BOS_ARCHS and tok.bos_token_id is not None:
@@ -258,10 +333,10 @@ def compute_val_loss(
         n_valid = int((lbs[:, 1:] != -100).sum().item())
         if n_valid == 0:
             continue
-        out = model(input_ids=inp, attention_mask=msk, labels=lbs)
-        tot_nll += float(out.loss.item()) * n_valid
+        tot_nll += float(completion_loss(model, inp, msk, lbs).item()) * n_valid
         tot_toks += n_valid
     model.train()
+    torch.cuda.empty_cache()
     return tot_nll / max(1, tot_toks)
 
 
@@ -307,7 +382,10 @@ def main() -> None:
     ap.add_argument("--skip-merge", action="store_true", help="Skip merged_bf16 export (useful for quick pilots).")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--resume", action="store_true", help="Save and resume full state at optimizer boundaries.")
     args = ap.parse_args()
+    if args.force and args.resume:
+        ap.error("--force and --resume are mutually exclusive")
 
     model_id = args.model or DEFAULT_MODELS[args.arch]
     lr = args.lr if args.lr > 0 else DEFAULT_LRS[args.arch]
@@ -358,6 +436,7 @@ def main() -> None:
                 model_id,
                 dtype=compute_dtype,
                 device_map="cuda:0",
+                use_kernels=False,
                 low_cpu_mem_usage=True,
             )
         else:
@@ -416,22 +495,29 @@ def main() -> None:
             optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_opt_steps
         )
 
-        init_val = compute_val_loss(model, val_items, pad_id, eval_bs, device)
-        print(
-            f"[train] step=0/{total_opt_steps} init_val_loss={init_val:.4f} "
-            f"(lr={lr:.1e}, bs={args.batch_size}x{args.grad_accum}, eval_bs={eval_bs}, grad_ckpt={use_ckpt})",
-            flush=True,
-        )
-
-        best_val = init_val
-        best_step = 0
         lora_dir = args.out_dir / "lora_best"
         lora_dir.mkdir(parents=True, exist_ok=True)
         latest_ckpt_dir = args.out_dir / "ckpt_latest"
-        best_peft_sd: dict[str, Any] = {
-            k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()
-        }
-        val_history: list[dict[str, Any]] = [{"opt_step": 0, "val_loss": round(init_val, 5)}]
+        state_file = args.out_dir / "training_state.pt"
+        signature = checkpoint_signature(args) if args.resume else None
+        if args.resume and state_file.exists():
+            opt_step, val_history, best_step, best_peft_sd = restore_training_state(
+                state_file, signature, model, optimizer, scheduler
+            )
+            init_val = val_history[0]["val_loss"]
+            best_val = min(row["val_loss"] for row in val_history)
+        else:
+            init_val = compute_val_loss(model, val_items, pad_id, eval_bs, device)
+            print(
+                f"[train] step=0/{total_opt_steps} init_val_loss={init_val:.4f} "
+                f"(lr={lr:.1e}, bs={args.batch_size}x{args.grad_accum}, eval_bs={eval_bs}, grad_ckpt={use_ckpt})",
+                flush=True,
+            )
+            best_val = init_val
+            opt_step = best_step = 0
+            best_peft_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+            val_history = [{"opt_step": 0, "val_loss": init_val}]
+            model.save_pretrained(str(lora_dir))
 
         schedule_batches: list[list[tuple[list[int], list[int]]]] = []
         pool_sz = args.batch_size * 32
@@ -449,16 +535,15 @@ def main() -> None:
 
         model.train()
         optimizer.zero_grad(set_to_none=True)
-        opt_step = 0
         running_loss = 0.0
         loss_cnt = 0
         t_window = time.perf_counter()
         window_steps = 0
 
-        for micro_idx, batch in enumerate(schedule_batches):
+        offset = opt_step * args.grad_accum
+        for micro_idx, batch in enumerate(schedule_batches[offset:], start=offset):
             inp, msk, lbs = collate_batch(batch, pad_id, device)
-            out = model(input_ids=inp, attention_mask=msk, labels=lbs)
-            loss = out.loss
+            loss = completion_loss(model, inp, msk, lbs)
             running_loss += float(loss.item())
             loss_cnt += 1
             (loss / args.grad_accum).backward()
@@ -489,13 +574,10 @@ def main() -> None:
                         flush=True,
                     )
 
-                if args.save_every_steps > 0 and opt_step % args.save_every_steps == 0:
-                    latest_ckpt_dir.mkdir(parents=True, exist_ok=True)
-                    model.save_pretrained(str(latest_ckpt_dir))
-
-                if (opt_step % eval_interval == 0) or (opt_step == total_opt_steps):
+                evaluated = opt_step % eval_interval == 0 or opt_step == total_opt_steps
+                if evaluated:
                     vloss = compute_val_loss(model, val_items, pad_id, eval_bs, device)
-                    val_history.append({"opt_step": opt_step, "val_loss": round(vloss, 5)})
+                    val_history.append({"opt_step": opt_step, "val_loss": vloss})
                     marker = ""
                     if vloss < best_val:
                         best_val = vloss
@@ -507,6 +589,14 @@ def main() -> None:
                         marker = " [NEW BEST -> DISK]"
                     vram_gb = torch.cuda.max_memory_allocated(device) / (1024**3)
                     print(f"  [val {opt_step}/{total_opt_steps}] val_loss={vloss:.4f} peak_vram={vram_gb:.2f}GB{marker}", flush=True)
+
+                periodic = args.save_every_steps > 0 and opt_step % args.save_every_steps == 0
+                if args.resume and (periodic or evaluated):
+                    save_training_state(
+                        state_file, signature, model, optimizer, scheduler, opt_step, val_history, best_step, best_peft_sd
+                    )
+                elif periodic:
+                    model.save_pretrained(str(latest_ckpt_dir))
 
         # Restore best checkpoint & export LoRA + merged BF16
         print(f"[train] Restoring best checkpoint from step={best_step} (val_loss={best_val:.4f})...", flush=True)

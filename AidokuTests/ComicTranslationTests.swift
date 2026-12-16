@@ -242,6 +242,36 @@ import UIKit
         #expect(!ComicLanguageDetector.shouldSkipArtworkBackdropBubble("¡Basta!", language: .spanish))
     }
 
+    @Test("Filters Webtoon Kingdom / Jjamtoon watermarks and repairs Korean/Spanish OCR stutters")
+    func filtersWebtoonKingdomWatermarksAndRepairsOCRStutters() {
+        #expect(ComicLanguageDetector.isPirateWatermark("가장 빠른 웹툰제공사이트 웹툰왕국토끼469 NEWTOKL/@65.COM"))
+        #expect(ComicLanguageDetector.isPirateWatermark("가장 빠른 웹문제공사이트 웹툰왕국 469 NEXTOKJ99COM"))
+        #expect(ComicLanguageDetector.isPirateWatermark("가장 빠른 웹문제공사이트) 웹툰왕국유토71469) NEINTOKIDOSCOM"))
+        #expect(ComicLanguageDetector.isPirateWatermark("가장 빠른 웹문제공사! 웹문왕국 46 INEMTOMLJOOCOM"))
+        #expect(ComicLanguageDetector.isPirateWatermark("가장 다른 웹문제공사이트 웹툰왕국 COM"))
+        #expect(ComicLanguageDetector.isPirateWatermark("가장 빠른웹문제공사이트 웹툰왕국 468 HTPS://NEWTOK1468.COM"))
+        #expect(ComicLanguageDetector.isPirateWatermark("가장나는 입문 공사이 웹툰왕국 468 HTTPS:JI AES.COMI"))
+        #expect(ComicLanguageDetector.isPirateWatermark("7802업문제공사이트 1웹툰왕국 468 HI IPS://NEW TOKM66.COMT"))
+        #expect(ComicLanguageDetector.isPirateWatermark("가장 빠른 입문제 공사이트 웹분장국뉴도 46% NEMIONITOg:COM"))
+        #expect(ComicLanguageDetector.isPirateWatermark("가장마른 남은공자이트 웹분왕국뉴토] HUPS:WNENTOKI4 ‚COV"))
+        #expect(ComicLanguageDetector.isPirateWatermark("가장빠라업문세공시이트, 맵분왕국토) 14681"))
+        #expect(ComicLanguageDetector.isPirateWatermark("¡Lee en puestra web! submanhwa.com*"))
+        #expect(!ComicLanguageDetector.isPirateWatermark("ETOON 에서 가장 빠른 웹 내 가토 모르는 다른 팀 사람인가?"))
+        #expect(ComicLanguageDetector.isPirateWatermark("짬툰"))
+        #expect(ComicLanguageDetector.isPirateWatermark("MANGA18FX.COM"))
+
+        #expect(ComicLanguageDetector.normalizeForTranslation("7, 그러는 팀장님도...", language: .korean) == "그, 그러는 팀장님도...")
+        #expect(ComicLanguageDetector.normalizeForTranslation("0, 어때? 평소에 안 입어봤던 스타일이라...", language: .korean) == "어, 어때? 평소에 안 입어봤던 스타일이라...")
+        #expect(ComicLanguageDetector.normalizeForTranslation("0뭐원 소리예요 갑자기!!!", language: .korean) == "뭐원 소리예요 갑자기!!!")
+        #expect(ComicLanguageDetector.normalizeForTranslation("저번에 제가 분명 잘못했다7...", language: .korean) == "저번에 제가 분명 잘못했다고...")
+        // Must not alter real numeric counters or currency
+        #expect(ComicLanguageDetector.normalizeForTranslation("7,000원이에요", language: .korean) == "7,000원이에요")
+        #expect(ComicLanguageDetector.normalizeForTranslation("0명", language: .korean) == "0명")
+
+        // Spanish double-bang OCR repair
+        #expect(ComicLanguageDetector.normalizeForTranslation("¡Isí!! ¡Correte dentro de mí!", language: .spanish) == "¡Sí!! ¡Correte dentro de mí!")
+    }
+
     @Test("Maps chapter language identifiers and identifies English chapters")
     func mapsChapterLanguagesAndDetectsEnglish() {
         #expect(ComicSourceLanguage.from(chapterLanguage: "ko") == .korean)
@@ -2264,5 +2294,87 @@ private func makeTranslationTextPageImage(
         #expect(await logger.status().pendingCount == 0)
         #expect(netBox.requests.first?.absoluteString == "http://100.88.1.5:11436/healthz")
         #expect(netBox.requests.last?.absoluteString == "http://100.88.1.5:11436/api/translation-logs")
+    }
+}
+
+@Suite struct AidokuV6PipelineTests {
+    @Test("Extracts recurring character names and honorifics deterministically for Series Bible")
+    func extractsSeriesGlossaryTerms() async {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aidoku-glossary-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let glossary = ComicSeriesGlossary(directoryURL: tempDir)
+        await glossary.recordTranslatedLines(
+            [
+                "Hey, Han Jungwoo, wait up!",
+                "Good morning, Haena.",
+                "Are you okay, Haena?",
+                "Please don't go, Oppa..."
+            ],
+            forSeriesKey: "test-series-1"
+        )
+        let terms = await glossary.terms(forSeriesKey: "test-series-1")
+        #expect(terms.contains("Han Jungwoo"))
+        #expect(terms.contains("Haena"))
+        #expect(terms.contains("Oppa"))
+        #expect(!terms.contains("Good"))
+        #expect(!terms.contains("Please"))
+    }
+
+    @Test("Builds canonical Aidoku v6 rich-context and Pass-2 scene editor prompts")
+    func buildsV6RichAndEditorPrompts() {
+        let bubbles = [
+            OCRTextBubble(
+                id: 1,
+                text: "여자 따먹고 싶단",
+                normalizedRect: NormalizedRect(x: 0.1, y: 0.1, width: 0.3, height: 0.1),
+                backgroundColor: .white,
+                textColor: .black,
+                isArtworkBackdrop: false,
+                sourceLanguage: .korean
+            ),
+            OCRTextBubble(
+                id: 2,
+                text: "생각 말곤 안해?",
+                normalizedRect: NormalizedRect(x: 0.1, y: 0.3, width: 0.3, height: 0.1),
+                backgroundColor: .white,
+                textColor: .black,
+                isArtworkBackdrop: false,
+                sourceLanguage: .korean
+            )
+        ]
+
+        let rich = LlamaCPPTranslationEngine.buildV6RichPrompts(
+            bubbles: bubbles,
+            sourceLanguage: .korean,
+            mangaTitle: "Love Cheer",
+            mangaGenres: ["Drama", "Romance"],
+            glossaryTerms: ["Kim Namwoo", "Team Leader"],
+            previousPairs: [BilingualContextPair(source: "미친...", translated: "You're crazy...")],
+            nextBubbles: ["아니..."]
+        )
+        #expect(rich.system.contains("senior Korean-to-English comic localization translator"))
+        #expect(rich.user.contains("Series: Love Cheer | Genres: Drama, Romance"))
+        #expect(rich.user.contains("Series Glossary (keep consistent):"))
+        #expect(rich.user.contains("- Kim Namwoo"))
+        #expect(rich.user.contains("- 미친... => You're crazy..."))
+        #expect(rich.user.contains("Upcoming next bubbles (lookahead for split sentences ONLY — do NOT translate):"))
+        #expect(rich.user.contains("- 아니..."))
+
+        let editor = LlamaCPPTranslationEngine.buildV6EditorPrompts(
+            sourceTexts: ["여자 따먹고 싶단", "생각 말곤 안해?"],
+            draftTranslations: ["I want to fuck a woman.", "Do you not do anything but think?"],
+            sourceLanguage: .korean,
+            mangaTitle: "Love Cheer",
+            mangaGenres: ["Drama"],
+            glossaryTerms: ["Kim Namwoo"],
+            previousPairs: [BilingualContextPair(source: "미친...", translated: "You're crazy...")]
+        )
+        #expect(editor.system.contains("senior Korean-to-English comic localization editor"))
+        #expect(editor.user.contains("Prior scene context (do NOT repeat):\n- 미친... => You're crazy..."))
+        #expect(editor.user.contains("1. Korean: 여자 따먹고 싶단\n   Draft: I want to fuck a woman."))
+        #expect(editor.user.contains("2. Korean: 생각 말곤 안해?\n   Draft: Do you not do anything but think?"))
+        #expect(!LocalLLMModel.gemma4_E4B_Aidoku_v5_IQ4.usesRichV6Prompts)
     }
 }

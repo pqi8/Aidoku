@@ -342,8 +342,43 @@ func extractBubbles(from path: String, lang: TargetLang) -> ImageOCRResultJSON {
     )
 }
 
+// Replay already recognized text through the same filters used by the reader.
+private struct ReplayLine: Decodable {
+    let language: ComicSourceLanguage
+    let text: String
+}
+
+private struct ReplayResult: Encodable {
+    let filtered: Bool
+    let normalized: String
+}
+
+private func replayOCR() throws {
+    let data = FileHandle.standardInput.readDataToEndOfFile()
+    let lines = try JSONDecoder().decode([ReplayLine].self, from: data)
+    let results = lines.map { line in
+        let clean = ComicLanguageDetector.stripInlineWatermarks(line.text)
+        let filtered = ComicLanguageDetector.isPirateWatermark(line.text)
+            || ComicLanguageDetector.isNoiseOrNonTranslatable(clean)
+        return ReplayResult(
+            filtered: filtered,
+            normalized: ComicLanguageDetector.normalizeForTranslation(clean, language: line.language)
+        )
+    }
+    FileHandle.standardOutput.write(try JSONEncoder().encode(results))
+}
+
 func runCLI() {
     let args = Array(CommandLine.arguments.dropFirst())
+    if args == ["--normalize-stdin"] {
+        do {
+            try replayOCR()
+        } catch {
+            fputs("Invalid OCR replay input: \(error)\n", stderr)
+            exit(2)
+        }
+        return
+    }
     var lang: TargetLang?
     var imagePaths: [String] = []
     var manifestPath: String?

@@ -215,6 +215,115 @@ def format_target_text(en_targets: list[str]) -> str:
     return "\n".join(f"{i}. {sanitize_line(t)}" for i, t in enumerate(en_targets, 1))
 
 
+def build_v6_rich_prompts(
+    src_bubbles: list[str],
+    *,
+    src_lang: str = "ko",
+    title: str = "",
+    genres: list[str] | None = None,
+    glossary: list[str] | None = None,
+    prev_pairs: list[tuple[str, str]] | None = None,
+    next_bubbles: list[str] | None = None,
+) -> tuple[str, str]:
+    """Canonical Aidoku v6 rich-context prompt (used in SFT, DPO, Metal eval, and Swift)."""
+    lang_name = _resolve_lang_name(src_lang)
+    n = len(src_bubbles)
+    if n > 1:
+        sys_p = (
+            f"You are a senior {lang_name}-to-English comic localization translator. "
+            "Translate into natural, idiomatic, concise English speech bubble dialogue matching the series tone and story flow. "
+            "Preserve exact speaker/subject direction, connect split sentences naturally, and silently repair OCR typos. "
+            f"Output ONLY the numbered English translations (1. to {n}.) with no {lang_name} text or notes."
+        )
+    else:
+        sys_p = (
+            f"You are a senior {lang_name}-to-English comic localization translator. "
+            "Translate into natural, idiomatic, concise English speech bubble dialogue matching the series tone and story flow. "
+            f"Output ONLY the English translation with no {lang_name} text or notes."
+        )
+
+    sections: list[str] = []
+    if title or genres:
+        meta = f"Series: {sanitize_line(title)}" if title else "Series: Unknown"
+        if genres:
+            clean_genres = [sanitize_line(g) for g in genres[:5] if sanitize_line(g)]
+            if clean_genres:
+                meta += f" | Genres: {', '.join(clean_genres)}"
+        sections.append(meta)
+    if glossary:
+        clean_g = [sanitize_line(g) for g in glossary[:10] if sanitize_line(g)]
+        if clean_g:
+            sections.append("Series Glossary (keep consistent):\n" + "\n".join(f"- {g}" for g in clean_g))
+    if prev_pairs:
+        ctx_lines = [f"- {sanitize_line(s)} => {sanitize_line(e)}" for s, e in prev_pairs[-10:] if s and e]
+        if ctx_lines:
+            sections.append("Recent dialogue for reference only (do NOT repeat):\n" + "\n".join(ctx_lines))
+
+    if n > 1:
+        numbered = "\n".join(f"{i}. {sanitize_line(b)}" for i, b in enumerate(src_bubbles, 1))
+        sections.append(
+            f"Translate these {n} {lang_name} comic speech bubbles into natural English "
+            f"(output ONLY 1. to {n}.):\n{numbered}"
+        )
+    else:
+        sections.append(
+            f"Translate this {lang_name} comic speech bubble into natural English "
+            f"(output ONLY the English line):\n{sanitize_line(src_bubbles[0])}"
+        )
+
+    if next_bubbles:
+        nxt_lines = [f"- {sanitize_line(x)}" for x in next_bubbles[:2] if sanitize_line(x)]
+        if nxt_lines:
+            sections.append("Upcoming next bubbles (lookahead for split sentences ONLY — do NOT translate):\n" + "\n".join(nxt_lines))
+
+    return sys_p, "\n\n".join(sections)
+
+
+def build_v6_editor_prompts(
+    src_bubbles: list[str],
+    draft_en: list[str],
+    *,
+    src_lang: str = "ko",
+    title: str = "",
+    genres: list[str] | None = None,
+    glossary: list[str] | None = None,
+    prev_pairs: list[tuple[str, str]] | None = None,
+) -> tuple[str, str]:
+    """Canonical Aidoku v6 Pass-2 scene localization editor prompt."""
+    lang_name = _resolve_lang_name(src_lang)
+    n = len(src_bubbles)
+    sys_p = (
+        f"You are a senior {lang_name}-to-English comic localization editor. "
+        "Polish the draft English dialogue against the original speech bubbles and story context into official comic release quality. "
+        "Fix literal phrasing, split sentences across bubbles, omitted subjects/pronouns/gender, OCR typos, and tone mismatches; "
+        "keep accurate natural lines intact. "
+        f"Output ONLY the final numbered English lines (1. to {n}.) with exact 1-to-1 count and zero notes."
+    )
+    sections: list[str] = []
+    if title or genres:
+        meta = f"Series: {sanitize_line(title)}" if title else "Series: Unknown"
+        if genres:
+            clean_genres = [sanitize_line(g) for g in genres[:5] if sanitize_line(g)]
+            if clean_genres:
+                meta += f" | Genres: {', '.join(clean_genres)}"
+        sections.append(meta)
+    if glossary:
+        clean_g = [sanitize_line(g) for g in glossary[:10] if sanitize_line(g)]
+        if clean_g:
+            sections.append("Series Glossary:\n" + "\n".join(f"- {g}" for g in clean_g))
+    if prev_pairs:
+        ctx_lines = [f"- {sanitize_line(s)} => {sanitize_line(e)}" for s, e in prev_pairs[-6:] if s and e]
+        if ctx_lines:
+            sections.append("Prior scene context (do NOT repeat):\n" + "\n".join(ctx_lines))
+
+    paired = "\n".join(
+        f"{i}. {lang_name}: {sanitize_line(s)}\n   Draft: {sanitize_line(d)}"
+        for i, (s, d) in enumerate(zip(src_bubbles, draft_en), 1)
+    )
+    sections.append(f"Polish these {n} bubbles into official-quality English (output ONLY 1. to {n}.):\n{paired}")
+    return sys_p, "\n\n".join(sections)
+
+
 def render_chat_pair(
     arch: str,
     src_bubbles: list[str] | None = None,
@@ -223,6 +332,13 @@ def render_chat_pair(
     *,
     src_lang: str = "ko",
     ko_bubbles: list[str] | None = None,
+    task: str = "standard",
+    title: str = "",
+    genres: list[str] | None = None,
+    glossary: list[str] | None = None,
+    prev_pairs: list[tuple[str, str]] | None = None,
+    next_bubbles: list[str] | None = None,
+    draft_en: list[str] | None = None,
 ) -> tuple[str, str]:
     """
     Render exact (prompt_text, completion_with_eos) matching:
@@ -230,13 +346,36 @@ def render_chat_pair(
     - hymt2:       LlamaCPPModelManager.swift lines 978-987 + HF chat template
     - qwen3_local: Qwen3 non-thinking ChatML using local LlamaCPPTranslationEngine prompt
     - qwen3:       Qwen3 non-thinking ChatML (Ollama think=false)
+    - gemma4_local: Gemma 4 turn format supporting standard, v6 rich, and v6 Pass-2 editor tasks
     """
     bubbles = src_bubbles if src_bubbles is not None else ko_bubbles
     if bubbles is None:
         raise ValueError("Either src_bubbles or ko_bubbles must be provided")
     prev = prev_lines or []
 
-    if arch in (
+    if task == "rich":
+        sys_p, usr_p = build_v6_rich_prompts(
+            bubbles,
+            src_lang=src_lang,
+            title=title,
+            genres=genres,
+            glossary=glossary,
+            prev_pairs=prev_pairs,
+            next_bubbles=next_bubbles,
+        )
+    elif task == "editor":
+        if not draft_en or len(draft_en) != len(bubbles):
+            raise ValueError("task='editor' requires draft_en with same length as src_bubbles")
+        sys_p, usr_p = build_v6_editor_prompts(
+            bubbles,
+            draft_en,
+            src_lang=src_lang,
+            title=title,
+            genres=genres,
+            glossary=glossary,
+            prev_pairs=prev_pairs,
+        )
+    elif arch in (
         "exaone4",
         "hymt2",
         "qwen3_local",
