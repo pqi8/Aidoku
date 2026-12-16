@@ -256,6 +256,9 @@ import UIKit
         #expect(ComicLanguageDetector.isPirateWatermark("가장마른 남은공자이트 웹분왕국뉴토] HUPS:WNENTOKI4 ‚COV"))
         #expect(ComicLanguageDetector.isPirateWatermark("가장빠라업문세공시이트, 맵분왕국토) 14681"))
         #expect(ComicLanguageDetector.isPirateWatermark("¡Lee en puestra web! submanhwa.com*"))
+        #expect(ComicLanguageDetector.isPirateWatermark("Read WEBTOONS & MANHWA in English Online Free"))
+        #expect(ComicLanguageDetector.isPirateWatermark("Read Webtoons and Korean Manhwa in English Online Free"))
+        #expect(ComicLanguageDetector.stripInlineWatermarks("AS TOON 누나 몸이 개 꼴려서 미칠 것 같긴 했지...") == "누나 몸이 개 꼴려서 미칠 것 같긴 했지...")
         #expect(!ComicLanguageDetector.isPirateWatermark("ETOON 에서 가장 빠른 웹 내 가토 모르는 다른 팀 사람인가?"))
         #expect(ComicLanguageDetector.isPirateWatermark("짬툰"))
         #expect(ComicLanguageDetector.isPirateWatermark("MANGA18FX.COM"))
@@ -1497,13 +1500,45 @@ private func makeTranslationTextPageImage(
         #expect(singlePrompt.contains("English"))
     }
 
+    @Test("Configures Gemma 4 E4B & E2B Aidoku v6.2 local models as defaults with Gemma 4 formatting")
+    func gemma4AidokuV62LocalModelIntegration() {
+        let e4b = LocalLLMModel.gemma4_E4B_Aidoku_v6_2_Q4
+        let e2b = LocalLLMModel.gemma4_E2B_Aidoku_v6_2_Q4
+        #expect(LocalLLMModel.allCases.first == e4b)
+        #expect(LocalLLMModel.allCases.contains(e2b))
+        #expect(TranslationSettings().localModel.defaultValue == e4b)
+        #expect(e4b.displayName == "Gemma 4 E4B Aidoku v6.2 (Q4)")
+        #expect(e2b.displayName == "Gemma 4 E2B Aidoku v6.2 (Q4)")
+        #expect(e4b.chatFormat == .gemma4)
+        #expect(e2b.chatFormat == .gemma4)
+        #expect(e4b.filename == "Gemma4-E4B-Aidoku-v6.2-Q4_K_M.gguf")
+        #expect(e2b.filename == "Gemma4-E2B-Aidoku-v6.2-Q4_K_M.gguf")
+        #expect(e4b.approximateBytes == 5_302_268_832)
+        #expect(e2b.approximateBytes == 3_416_114_496)
+        #expect(e4b.engineId == "local-gguf-gemma4-e4b-aidoku-v6.2-q4")
+        #expect(e2b.engineId == "local-gguf-gemma4-e2b-aidoku-v6.2-q4")
+        #expect(!e4b.usesRichV6Prompts)
+        #expect(!e2b.usesRichV6Prompts)
+        #expect(
+            LocalLLMModel.resolvedDownloadURL(
+                for: e4b,
+                serverBaseURL: " 192.168.50.77:11436/ "
+            ).absoluteString == "http://192.168.50.77:11436/Gemma4-E4B-Aidoku-v6.2-Q4_K_M.gguf"
+        )
+        #expect(
+            LocalLLMModel.resolvedDownloadURL(
+                for: e2b,
+                serverBaseURL: " 192.168.50.77:11436/ "
+            ).absoluteString == "http://192.168.50.77:11436/Gemma4-E2B-Aidoku-v6.2-Q4_K_M.gguf"
+        )
+    }
+
     @Test("Configures Gemma 4 E4B & E2B Aidoku v5 local models with Gemma 4 chat formatting and stop stripping")
     func gemma4AidokuV5LocalModelIntegration() {
         let e4b = LocalLLMModel.gemma4_E4B_Aidoku_v5_IQ4
         let e2b = LocalLLMModel.gemma4_E2B_Aidoku_v5_Q4
-        #expect(LocalLLMModel.allCases.first == e4b)
+        #expect(LocalLLMModel.allCases.contains(e4b))
         #expect(LocalLLMModel.allCases.contains(e2b))
-        #expect(TranslationSettings().localModel.defaultValue == e4b)
 
         #expect(e4b.chatFormat == .gemma4)
         #expect(e4b.filename == "Gemma4-E4B-Aidoku-v5-IQ4_XS.gguf")
@@ -2375,6 +2410,8 @@ private func makeTranslationTextPageImage(
         #expect(editor.user.contains("Prior scene context (do NOT repeat):\n- 미친... => You're crazy..."))
         #expect(editor.user.contains("1. Korean: 여자 따먹고 싶단\n   Draft: I want to fuck a woman."))
         #expect(editor.user.contains("2. Korean: 생각 말곤 안해?\n   Draft: Do you not do anything but think?"))
+        #expect(!LocalLLMModel.gemma4_E4B_Aidoku_v6_2_Q4.usesRichV6Prompts)
+        #expect(!LocalLLMModel.gemma4_E2B_Aidoku_v6_2_Q4.usesRichV6Prompts)
         #expect(!LocalLLMModel.gemma4_E4B_Aidoku_v5_IQ4.usesRichV6Prompts)
     }
 }
