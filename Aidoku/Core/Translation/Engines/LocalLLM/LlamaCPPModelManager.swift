@@ -552,9 +552,179 @@ private final class DownloadDelegateProxy: NSObject, URLSessionDownloadDelegate,
     }
 }
 
+/// Coordinates foreground-only Metal GPU execution so iOS background transitions do not abort command buffers.
+final class LlamaForegroundExecutionGate: @unchecked Sendable {
+    struct Snapshot: Equatable, Sendable {
+        let isSuspended: Bool
+        let generation: UInt64
+    }
+
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private let lock = NSLock()
+    private let notificationCenter: NotificationCenter
+    private let initialBackgroundCheck: (@Sendable () async -> Bool)?
+    private var isSuspended = false
+    private var hasObservedLifecycleEvent = false
+    private var hasCheckedInitialState = false
+    private var generation: UInt64 = 0
+    private var waiters: [Waiter] = []
+    private var observers: [NSObjectProtocol] = []
+
+    init(
+        notificationCenter: NotificationCenter = .default,
+        initialBackgroundCheck: (@Sendable () async -> Bool)? = {
+            await MainActor.run {
+                UIApplication.shared.applicationState == .background
+            }
+        }
+    ) {
+        self.notificationCenter = notificationCenter
+        self.initialBackgroundCheck = initialBackgroundCheck
+
+        let resignObserver = notificationCenter.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.markSuspended()
+        }
+        let backgroundObserver = notificationCenter.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.markSuspended()
+        }
+        let activeObserver = notificationCenter.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.markActive()
+        }
+        observers = [resignObserver, backgroundObserver, activeObserver]
+    }
+
+    deinit {
+        for observer in observers {
+            notificationCenter.removeObserver(observer)
+        }
+    }
+
+    var currentSnapshot: Snapshot {
+        lock.lock()
+        let snapshot = Snapshot(isSuspended: isSuspended, generation: generation)
+        lock.unlock()
+        return snapshot
+    }
+
+    func markSuspended() {
+        lock.lock()
+        hasObservedLifecycleEvent = true
+        isSuspended = true
+        generation &+= 1
+        lock.unlock()
+    }
+
+    func markActive() {
+        lock.lock()
+        hasObservedLifecycleEvent = true
+        isSuspended = false
+        let pending = waiters
+        waiters.removeAll(keepingCapacity: false)
+        lock.unlock()
+
+        for waiter in pending {
+            waiter.continuation.resume()
+        }
+    }
+
+    func waitUntilActive() async throws {
+        try Task.checkCancellation()
+
+        let shouldCheckInitialState: Bool = {
+            lock.lock()
+            let needed = !hasCheckedInitialState && !hasObservedLifecycleEvent
+            lock.unlock()
+            return needed
+        }()
+
+        if shouldCheckInitialState, let initialBackgroundCheck {
+            let initiallyBackgrounded = await initialBackgroundCheck()
+            lock.lock()
+            hasCheckedInitialState = true
+            if initiallyBackgrounded && !hasObservedLifecycleEvent {
+                isSuspended = true
+                generation &+= 1
+            }
+            lock.unlock()
+        } else {
+            lock.lock()
+            hasCheckedInitialState = true
+            lock.unlock()
+        }
+
+        try Task.checkCancellation()
+
+        let alreadyActive: Bool = {
+            lock.lock()
+            let active = !isSuspended
+            lock.unlock()
+            return active
+        }()
+        if alreadyActive {
+            return
+        }
+
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if !isSuspended {
+                    lock.unlock()
+                    continuation.resume()
+                    return
+                }
+                waiters.append(Waiter(id: waiterID, continuation: continuation))
+                lock.unlock()
+            }
+        } onCancel: { [weak self] in
+            self?.cancelWaiter(id: waiterID)
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        lock.lock()
+        let removed: Waiter?
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            removed = waiters.remove(at: index)
+        } else {
+            removed = nil
+        }
+        lock.unlock()
+        removed?.continuation.resume(throwing: CancellationError())
+    }
+}
+
 /// Serialized actor runtime managing a single loaded llama.cpp model and KV context.
 actor LlamaCPPRuntime {
     static let shared = LlamaCPPRuntime()
+
+    enum RecoveryAction: Equatable, Sendable {
+        case waitForForegroundAndRetryGPU
+        case retryFreshGPU
+        case fallbackToCPU
+        case fail
+    }
 
     private struct LockWaiter {
         let id: UUID
@@ -562,18 +732,36 @@ actor LlamaCPPRuntime {
     }
 
     #if canImport(llama)
-    private struct LoadedSession {
+    fileprivate struct LoadedSession {
         let model: LocalLLMModel
         let modelPtr: OpaquePointer
         let ctxPtr: OpaquePointer
         let vocab: OpaquePointer
+        let usedGPU: Bool
     }
 
-    private struct DecodeConfiguration {
+    fileprivate struct DecodeConfiguration {
         let startPosition: Int32
         let maxTokens: Int
         let temperature: Float
         let stopSequences: [String]
+    }
+
+    fileprivate struct InferenceFailure: Error {
+        let phase: String
+        let status: Int32
+        let detail: String?
+        let suspendedDuringCall: Bool
+
+        var translationError: ComicTranslationError {
+            .translationFailed(
+                LlamaCPPRuntime.formatProcessFailureMessage(
+                    phase: phase,
+                    status: status,
+                    detail: detail
+                )
+            )
+        }
     }
 
     private final class LogRecorder: @unchecked Sendable {
@@ -593,8 +781,8 @@ actor LlamaCPPRuntime {
             guard !trimmed.isEmpty else { return }
             lock.lock()
             recentErrors.append(trimmed)
-            if recentErrors.count > 6 {
-                recentErrors.removeFirst(recentErrors.count - 6)
+            if recentErrors.count > 8 {
+                recentErrors.removeFirst(recentErrors.count - 8)
             }
             lock.unlock()
         }
@@ -618,11 +806,13 @@ actor LlamaCPPRuntime {
     }()
 
     private static let contextSize: UInt32 = 2048
-    private static let batchSize: UInt32 = 512
+    private static let batchSize: UInt32 = 256
+    private static let microBatchSize: UInt32 = 128
 
     private var loadedSession: LoadedSession?
     #endif
 
+    private let foregroundGate = LlamaForegroundExecutionGate()
     private var isBusy = false
     private var pendingUnload = false
     private var lockWaiters: [LockWaiter] = []
@@ -638,6 +828,51 @@ actor LlamaCPPRuntime {
                 await LlamaCPPRuntime.shared.unloadAll()
             }
         }
+    }
+
+    static func isBackgroundPermissionDetail(_ detail: String?) -> Bool {
+        guard let detail, !detail.isEmpty else { return false }
+        let lowered = detail.lowercased()
+        return lowered.contains("insufficient permission")
+            || lowered.contains("backgroundexecutionnotpermitted")
+            || lowered.contains("from background")
+    }
+
+    // swiftlint:disable:next function_parameter_count
+    static func recoveryAction(
+        usedGPU: Bool,
+        wasReusedSession: Bool,
+        suspendedDuringCall: Bool,
+        detail: String?,
+        backgroundRetriesRemaining: Int,
+        freshGPURetryUsed: Bool,
+        alreadyForcedCPU: Bool
+    ) -> RecoveryAction {
+        if usedGPU,
+           backgroundRetriesRemaining > 0,
+           suspendedDuringCall || isBackgroundPermissionDetail(detail)
+        {
+            return .waitForForegroundAndRetryGPU
+        }
+        if usedGPU, wasReusedSession, !freshGPURetryUsed {
+            return .retryFreshGPU
+        }
+        if usedGPU, !alreadyForcedCPU {
+            return .fallbackToCPU
+        }
+        return .fail
+    }
+
+    static func formatProcessFailureMessage(
+        phase: String,
+        status: Int32,
+        detail: String?
+    ) -> String {
+        guard let detail = detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty else {
+            return "\(phase) failed (code \(status))."
+        }
+        let compact = detail.count > 180 ? String(detail.prefix(180)) + "…" : detail
+        return "\(phase) failed (code \(status): \(compact))."
     }
 
     func unload(ifMatching model: LocalLLMModel) {
@@ -692,55 +927,61 @@ actor LlamaCPPRuntime {
         try await acquireLock()
         defer { releaseLockAndHandlePendingUnload() }
 
-        try Task.checkCancellation()
+        var forceCPU = false
+        var backgroundRetriesRemaining = 2
+        var freshGPURetryUsed = false
 
-        let session = try ensureLoaded(model: model)
-        if let memory = llama_get_memory(session.ctxPtr) {
-            llama_memory_clear(memory, true)
+        while true {
+            try Task.checkCancellation()
+            if !forceCPU {
+                try await foregroundGate.waitUntilActive()
+            }
+
+            let wasReusedSession = loadedSession.map { existing in
+                existing.model == model && (!forceCPU || !existing.usedGPU)
+            } ?? false
+            let session = try ensureLoaded(model: model, forceCPU: forceCPU)
+
+            do {
+                return try await runGenerationAttempt(
+                    session: session,
+                    model: model,
+                    systemPrompt: systemPrompt,
+                    userPrompt: userPrompt,
+                    maxTokens: maxTokens,
+                    temperature: temperature,
+                    stopSequences: stopSequences
+                )
+            } catch let failure as InferenceFailure {
+                // Tear down the llama context immediately because Metal command buffer failures
+                // leave ggml_metal in a sticky error state until recreated.
+                freeLoadedSession()
+
+                let action = Self.recoveryAction(
+                    usedGPU: session.usedGPU,
+                    wasReusedSession: wasReusedSession,
+                    suspendedDuringCall: failure.suspendedDuringCall,
+                    detail: failure.detail,
+                    backgroundRetriesRemaining: backgroundRetriesRemaining,
+                    freshGPURetryUsed: freshGPURetryUsed,
+                    alreadyForcedCPU: forceCPU
+                )
+                switch action {
+                    case .waitForForegroundAndRetryGPU:
+                        backgroundRetriesRemaining -= 1
+                        try await foregroundGate.waitUntilActive()
+                        continue
+                    case .retryFreshGPU:
+                        freshGPURetryUsed = true
+                        continue
+                    case .fallbackToCPU:
+                        forceCPU = true
+                        continue
+                    case .fail:
+                        throw failure.translationError
+                }
+            }
         }
-
-        let prompt = Self.formatPrompt(
-            model: model,
-            modelPtr: session.modelPtr,
-            systemPrompt: systemPrompt,
-            userPrompt: userPrompt
-        )
-        let promptTokens = Self.tokenize(
-            prompt: prompt,
-            vocab: session.vocab,
-            addSpecial: model.chatFormat != .hyMT2
-        )
-        guard !promptTokens.isEmpty else {
-            throw ComicTranslationError.translationFailed("Local prompt tokenization produced no tokens.")
-        }
-
-        let nCtx = Int(llama_n_ctx(session.ctxPtr))
-        guard promptTokens.count < nCtx else {
-            throw ComicTranslationError.translationFailed(
-                "Prompt exceeds local model context window (\(promptTokens.count) / \(nCtx) tokens)."
-            )
-        }
-
-        guard let batch = llama_batch_ext_init(session.ctxPtr) else {
-            throw ComicTranslationError.translationFailed("Failed to allocate llama batch.")
-        }
-        defer { llama_batch_ext_free(batch) }
-
-        try await prefill(tokens: promptTokens, ctxPtr: session.ctxPtr, batch: batch)
-
-        let remainingCapacity = max(1, nCtx - promptTokens.count)
-        let decodeConfig = DecodeConfiguration(
-            startPosition: Int32(promptTokens.count),
-            maxTokens: min(maxTokens, remainingCapacity),
-            temperature: temperature,
-            stopSequences: stopSequences
-        )
-
-        return try await decodeTokens(
-            session: session,
-            batch: batch,
-            configuration: decodeConfig
-        )
         #else
         throw ComicTranslationError.translationFailed("Local GGUF runtime is unavailable on this build.")
         #endif
@@ -795,17 +1036,133 @@ actor LlamaCPPRuntime {
             next.continuation.resume()
         }
     }
+}
 
-    #if canImport(llama)
-    private func freeLoadedSession() {
+extension LlamaCPPRuntime {
+    static func formatChatPrompt(
+        chatFormat: LocalLLMModel.ChatFormat,
+        systemPrompt: String,
+        userPrompt: String
+    ) -> String? {
+        switch chatFormat {
+            case .exaone4:
+                if systemPrompt.isEmpty {
+                    "[|user|]\n\(userPrompt)[|endofturn|]\n"
+                        + "[|assistant|]\n<think>\n\n</think>\n\n"
+                } else {
+                    "[|system|]\n\(systemPrompt)[|endofturn|]\n"
+                        + "[|user|]\n\(userPrompt)[|endofturn|]\n"
+                        + "[|assistant|]\n<think>\n\n</think>\n\n"
+                }
+            case .exaone35:
+                "[|system|]\(systemPrompt)[|endofturn|]\n"
+                    + "[|user|]\(userPrompt)\n[|assistant|]"
+            case .hyMT2:
+                if systemPrompt.isEmpty {
+                    "<\u{FF5C}hy_begin\u{2581}of\u{2581}sentence\u{FF5C}>"
+                        + "<\u{FF5C}hy_User\u{FF5C}>\(userPrompt)"
+                        + "<\u{FF5C}hy_Assistant\u{FF5C}>"
+                } else {
+                    "<\u{FF5C}hy_begin\u{2581}of\u{2581}sentence\u{FF5C}>\(systemPrompt)"
+                        + "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}3\u{FF5C}>"
+                        + "<\u{FF5C}hy_User\u{FF5C}>\(userPrompt)"
+                        + "<\u{FF5C}hy_Assistant\u{FF5C}>"
+                }
+            case .qwen3:
+                if systemPrompt.isEmpty {
+                    "<|im_start|>user\n\(userPrompt)<|im_end|>\n"
+                        + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                } else {
+                    "<|im_start|>system\n\(systemPrompt)<|im_end|>\n"
+                        + "<|im_start|>user\n\(userPrompt)<|im_end|>\n"
+                        + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                }
+            case .gemma4:
+                if systemPrompt.isEmpty {
+                    "<|turn>user\n\(userPrompt)<turn|>\n"
+                        + "<|turn>model\n"
+                } else {
+                    "<|turn>system\n\(systemPrompt)<turn|>\n"
+                        + "<|turn>user\n\(userPrompt)<turn|>\n"
+                        + "<|turn>model\n"
+                }
+            case .modelTemplate:
+                nil
+        }
+    }
+}
+
+#if canImport(llama)
+private extension LlamaCPPRuntime {
+    func runGenerationAttempt(
+        session: LoadedSession,
+        model: LocalLLMModel,
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int,
+        temperature: Float,
+        stopSequences: [String]
+    ) async throws -> String {
+        if let memory = llama_get_memory(session.ctxPtr) {
+            llama_memory_clear(memory, true)
+        }
+
+        let prompt = Self.formatPrompt(
+            model: model,
+            modelPtr: session.modelPtr,
+            systemPrompt: systemPrompt,
+            userPrompt: userPrompt
+        )
+        let promptTokens = Self.tokenize(
+            prompt: prompt,
+            vocab: session.vocab,
+            addSpecial: model.chatFormat != .hyMT2
+        )
+        guard !promptTokens.isEmpty else {
+            throw ComicTranslationError.translationFailed("Local prompt tokenization produced no tokens.")
+        }
+
+        let nCtx = Int(llama_n_ctx(session.ctxPtr))
+        guard promptTokens.count < nCtx else {
+            throw ComicTranslationError.translationFailed(
+                "Prompt exceeds local model context window (\(promptTokens.count) / \(nCtx) tokens)."
+            )
+        }
+
+        guard let batch = llama_batch_ext_init(session.ctxPtr) else {
+            throw ComicTranslationError.translationFailed("Failed to allocate llama batch.")
+        }
+        defer { llama_batch_ext_free(batch) }
+
+        try await prefill(tokens: promptTokens, session: session, batch: batch)
+
+        let remainingCapacity = max(1, nCtx - promptTokens.count)
+        let decodeConfig = DecodeConfiguration(
+            startPosition: Int32(promptTokens.count),
+            maxTokens: min(maxTokens, remainingCapacity),
+            temperature: temperature,
+            stopSequences: stopSequences
+        )
+
+        return try await decodeTokens(
+            session: session,
+            batch: batch,
+            configuration: decodeConfig
+        )
+    }
+
+    func freeLoadedSession() {
         guard let session = loadedSession else { return }
         loadedSession = nil
         llama_free(session.ctxPtr)
         llama_model_free(session.modelPtr)
     }
 
-    private func ensureLoaded(model: LocalLLMModel) throws -> LoadedSession {
-        if let loadedSession, loadedSession.model == model {
+    func ensureLoaded(model: LocalLLMModel, forceCPU: Bool = false) throws -> LoadedSession {
+        if let loadedSession,
+           loadedSession.model == model,
+           (!forceCPU || !loadedSession.usedGPU)
+        {
             return loadedSession
         }
 
@@ -827,68 +1184,87 @@ actor LlamaCPPRuntime {
             (0, LLAMA_LOAD_MODE_NONE, LLAMA_LAZY_MODE_OFF)
         ]
         #else
-        loadAttempts = [
-            (99, LLAMA_LOAD_MODE_MMAP, preferredLazyMode),
-            (99, LLAMA_LOAD_MODE_NONE, LLAMA_LAZY_MODE_OFF),
-            (0, LLAMA_LOAD_MODE_MMAP, preferredLazyMode)
-        ]
+        if forceCPU {
+            loadAttempts = [
+                (0, LLAMA_LOAD_MODE_MMAP, preferredLazyMode),
+                (0, LLAMA_LOAD_MODE_NONE, LLAMA_LAZY_MODE_OFF)
+            ]
+        } else {
+            loadAttempts = [
+                (99, LLAMA_LOAD_MODE_MMAP, preferredLazyMode),
+                (99, LLAMA_LOAD_MODE_NONE, LLAMA_LAZY_MODE_OFF),
+                (0, LLAMA_LOAD_MODE_MMAP, preferredLazyMode)
+            ]
+        }
         #endif
 
-        var loadedModelPtr: OpaquePointer?
+        let threads = Int32(max(2, min(ProcessInfo.processInfo.activeProcessorCount - 2, 6)))
+        var lastErrorStage = "load"
         var lastLoadError: String?
+
         for attempt in loadAttempts {
             LogRecorder.shared.reset()
             var modelParams = llama_model_default_params()
             modelParams.n_gpu_layers = attempt.gpuLayers
             modelParams.load_mode = attempt.loadMode
             modelParams.lazy_mode = attempt.lazyMode
-            if let ptr = modelURL.path.withCString({ llama_model_load_from_file($0, modelParams) }) {
-                loadedModelPtr = ptr
-                break
+            guard let modelPtr = modelURL.path.withCString({ llama_model_load_from_file($0, modelParams) }) else {
+                lastErrorStage = "load"
+                lastLoadError = LogRecorder.shared.summary()
+                continue
             }
-            lastLoadError = LogRecorder.shared.summary()
+
+            var ctxParams = llama_context_default_params()
+            ctxParams.n_ctx = Self.contextSize
+            ctxParams.n_batch = Self.batchSize
+            ctxParams.n_ubatch = Self.microBatchSize
+            ctxParams.swa_full = false
+            ctxParams.n_threads = threads
+            ctxParams.n_threads_batch = threads
+
+            LogRecorder.shared.reset()
+            guard let ctxPtr = llama_init_from_model(modelPtr, ctxParams) else {
+                lastErrorStage = "initialize context for"
+                lastLoadError = LogRecorder.shared.summary()
+                llama_model_free(modelPtr)
+                continue
+            }
+
+            guard let vocab = llama_model_get_vocab(modelPtr) else {
+                llama_free(ctxPtr)
+                llama_model_free(modelPtr)
+                throw ComicTranslationError.translationFailed("Failed to read vocabulary for \(model.displayName).")
+            }
+
+            let session = LoadedSession(
+                model: model,
+                modelPtr: modelPtr,
+                ctxPtr: ctxPtr,
+                vocab: vocab,
+                usedGPU: attempt.gpuLayers > 0
+            )
+            loadedSession = session
+            return session
         }
 
-        guard let modelPtr = loadedModelPtr else {
-            let detail = lastLoadError.map { " (\($0))" } ?? ""
-            throw ComicTranslationError.translationFailed("Failed to load \(model.displayName)\(detail).")
-        }
-
-        let threads = Int32(max(2, min(ProcessInfo.processInfo.activeProcessorCount - 2, 6)))
-        var ctxParams = llama_context_default_params()
-        ctxParams.n_ctx = Self.contextSize
-        ctxParams.n_batch = Self.batchSize
-        ctxParams.n_threads = threads
-        ctxParams.n_threads_batch = threads
-
-        LogRecorder.shared.reset()
-        guard let ctxPtr = llama_init_from_model(modelPtr, ctxParams) else {
-            let detail = LogRecorder.shared.summary().map { " (\($0))" } ?? ""
-            llama_model_free(modelPtr)
-            throw ComicTranslationError.translationFailed("Failed to initialize context for \(model.displayName)\(detail).")
-        }
-
-        guard let vocab = llama_model_get_vocab(modelPtr) else {
-            llama_free(ctxPtr)
-            llama_model_free(modelPtr)
-            throw ComicTranslationError.translationFailed("Failed to read vocabulary for \(model.displayName).")
-        }
-
-        let session = LoadedSession(model: model, modelPtr: modelPtr, ctxPtr: ctxPtr, vocab: vocab)
-        loadedSession = session
-        return session
+        let detail = lastLoadError.map { " (\($0))" } ?? ""
+        throw ComicTranslationError.translationFailed("Failed to \(lastErrorStage) \(model.displayName)\(detail).")
     }
 
-    private func prefill(
+    func prefill(
         tokens: [llama_token],
-        ctxPtr: OpaquePointer,
+        session: LoadedSession,
         batch: OpaquePointer
     ) async throws {
-        let maxChunk = max(1, Int(llama_n_batch(ctxPtr)))
+        let maxChunk = max(1, min(Int(llama_n_batch(session.ctxPtr)), Int(llama_n_ubatch(session.ctxPtr))))
         var offset = 0
 
         while offset < tokens.count {
             try Task.checkCancellation()
+            if session.usedGPU {
+                try await foregroundGate.waitUntilActive()
+            }
+
             let end = min(offset + maxChunk, tokens.count)
             llama_batch_ext_clear(batch)
 
@@ -903,9 +1279,24 @@ actor LlamaCPPRuntime {
                 llama_batch_ext_set_output_logits(batch, idx, isVeryLast)
             }
 
-            let status = llama_process(ctxPtr, LLAMA_PROCESS_TYPE_DECODE, batch)
-            guard status == 0 else {
-                throw ComicTranslationError.translationFailed("Prompt prefill failed (code \(status)).")
+            LogRecorder.shared.reset()
+            let snapshotBefore = foregroundGate.currentSnapshot
+            let status = llama_process(session.ctxPtr, LLAMA_PROCESS_TYPE_DECODE, batch)
+            if status != 0 {
+                let detail = LogRecorder.shared.summary()
+                let snapshotAfter = foregroundGate.currentSnapshot
+                let suspendedDuringCall = snapshotAfter.isSuspended || snapshotAfter.generation != snapshotBefore.generation
+                LogManager.logger.error(
+                    "Local LLM prompt prefill failed (model=\(session.model.rawValue), status=\(status), "
+                        + "gpu=\(session.usedGPU), suspended=\(suspendedDuringCall), chunk=\(offset)..<\(end)/\(tokens.count)): "
+                        + "\(detail ?? "no llama log")"
+                )
+                throw InferenceFailure(
+                    phase: "Prompt prefill",
+                    status: status,
+                    detail: detail,
+                    suspendedDuringCall: suspendedDuringCall
+                )
             }
 
             offset = end
@@ -915,7 +1306,7 @@ actor LlamaCPPRuntime {
         }
     }
 
-    private func decodeTokens(
+    func decodeTokens(
         session: LoadedSession,
         batch: OpaquePointer,
         configuration: DecodeConfiguration
@@ -985,6 +1376,9 @@ actor LlamaCPPRuntime {
             }
 
             if step + 1 < configuration.maxTokens {
+                if session.usedGPU {
+                    try await foregroundGate.waitUntilActive()
+                }
                 llama_batch_ext_clear(batch)
                 let idx = llama_batch_ext_add_token(batch, 0, nextToken)
                 guard idx >= 0 else {
@@ -995,71 +1389,31 @@ actor LlamaCPPRuntime {
                 llama_batch_ext_set_output_logits(batch, idx, true)
                 currentPos += 1
 
+                LogRecorder.shared.reset()
+                let snapshotBefore = foregroundGate.currentSnapshot
                 let status = llama_process(session.ctxPtr, LLAMA_PROCESS_TYPE_DECODE, batch)
-                guard status == 0 else {
-                    throw ComicTranslationError.translationFailed("Token decode failed (code \(status)).")
+                if status != 0 {
+                    let detail = LogRecorder.shared.summary()
+                    let snapshotAfter = foregroundGate.currentSnapshot
+                    let suspendedDuringCall = snapshotAfter.isSuspended || snapshotAfter.generation != snapshotBefore.generation
+                    LogManager.logger.error(
+                        "Local LLM token decode failed (model=\(session.model.rawValue), status=\(status), "
+                            + "gpu=\(session.usedGPU), suspended=\(suspendedDuringCall), step=\(step)): "
+                            + "\(detail ?? "no llama log")"
+                    )
+                    throw InferenceFailure(
+                        phase: "Token decode",
+                        status: status,
+                        detail: detail,
+                        suspendedDuringCall: suspendedDuringCall
+                    )
                 }
             }
         }
 
         return Self.decodeUTF8(generatedBytes)
     }
-    #endif
-    static func formatChatPrompt(
-        chatFormat: LocalLLMModel.ChatFormat,
-        systemPrompt: String,
-        userPrompt: String
-    ) -> String? {
-        switch chatFormat {
-            case .exaone4:
-                if systemPrompt.isEmpty {
-                    "[|user|]\n\(userPrompt)[|endofturn|]\n"
-                        + "[|assistant|]\n<think>\n\n</think>\n\n"
-                } else {
-                    "[|system|]\n\(systemPrompt)[|endofturn|]\n"
-                        + "[|user|]\n\(userPrompt)[|endofturn|]\n"
-                        + "[|assistant|]\n<think>\n\n</think>\n\n"
-                }
-            case .exaone35:
-                "[|system|]\(systemPrompt)[|endofturn|]\n"
-                    + "[|user|]\(userPrompt)\n[|assistant|]"
-            case .hyMT2:
-                if systemPrompt.isEmpty {
-                    "<\u{FF5C}hy_begin\u{2581}of\u{2581}sentence\u{FF5C}>"
-                        + "<\u{FF5C}hy_User\u{FF5C}>\(userPrompt)"
-                        + "<\u{FF5C}hy_Assistant\u{FF5C}>"
-                } else {
-                    "<\u{FF5C}hy_begin\u{2581}of\u{2581}sentence\u{FF5C}>\(systemPrompt)"
-                        + "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}3\u{FF5C}>"
-                        + "<\u{FF5C}hy_User\u{FF5C}>\(userPrompt)"
-                        + "<\u{FF5C}hy_Assistant\u{FF5C}>"
-                }
-            case .qwen3:
-                if systemPrompt.isEmpty {
-                    "<|im_start|>user\n\(userPrompt)<|im_end|>\n"
-                        + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                } else {
-                    "<|im_start|>system\n\(systemPrompt)<|im_end|>\n"
-                        + "<|im_start|>user\n\(userPrompt)<|im_end|>\n"
-                        + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                }
-            case .gemma4:
-                if systemPrompt.isEmpty {
-                    "<|turn>user\n\(userPrompt)<turn|>\n"
-                        + "<|turn>model\n"
-                } else {
-                    "<|turn>system\n\(systemPrompt)<turn|>\n"
-                        + "<|turn>user\n\(userPrompt)<turn|>\n"
-                        + "<|turn>model\n"
-                }
-            case .modelTemplate:
-                nil
-        }
-    }
-}
 
-#if canImport(llama)
-private extension LlamaCPPRuntime {
     static func decodeUTF8(_ bytes: [UInt8]) -> String {
         guard !bytes.isEmpty else { return "" }
         if let exact = String(bytes: bytes, encoding: .utf8) {

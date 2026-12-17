@@ -2414,4 +2414,127 @@ private func makeTranslationTextPageImage(
         #expect(!LocalLLMModel.gemma4_E2B_Aidoku_v6_2_Q4.usesRichV6Prompts)
         #expect(!LocalLLMModel.gemma4_E4B_Aidoku_v5_IQ4.usesRichV6Prompts)
     }
+
+    @Test("LlamaCPPRuntime recovery policy handles background revocation, poisoned GPU sessions, and CPU fallback")
+    func llamaRuntimeRecoveryPolicy() {
+        #expect(
+            LlamaCPPRuntime.recoveryAction(
+                usedGPU: true,
+                wasReusedSession: true,
+                suspendedDuringCall: true,
+                detail: nil,
+                backgroundRetriesRemaining: 2,
+                freshGPURetryUsed: false,
+                alreadyForcedCPU: false
+            ) == .waitForForegroundAndRetryGPU
+        )
+        #expect(
+            LlamaCPPRuntime.recoveryAction(
+                usedGPU: true,
+                wasReusedSession: false,
+                suspendedDuringCall: false,
+                detail: "ggml_metal_synchronize: error: Insufficient Permission (to submit GPU work from background)",
+                backgroundRetriesRemaining: 1,
+                freshGPURetryUsed: false,
+                alreadyForcedCPU: false
+            ) == .waitForForegroundAndRetryGPU
+        )
+        #expect(
+            LlamaCPPRuntime.recoveryAction(
+                usedGPU: true,
+                wasReusedSession: true,
+                suspendedDuringCall: false,
+                detail: "backend is in error state from a previous command buffer failure",
+                backgroundRetriesRemaining: 2,
+                freshGPURetryUsed: false,
+                alreadyForcedCPU: false
+            ) == .retryFreshGPU
+        )
+        #expect(
+            LlamaCPPRuntime.recoveryAction(
+                usedGPU: true,
+                wasReusedSession: false,
+                suspendedDuringCall: false,
+                detail: "ggml_metal_synchronize: error: command buffer 0 failed with status 5",
+                backgroundRetriesRemaining: 2,
+                freshGPURetryUsed: false,
+                alreadyForcedCPU: false
+            ) == .fallbackToCPU
+        )
+        #expect(
+            LlamaCPPRuntime.recoveryAction(
+                usedGPU: true,
+                wasReusedSession: true,
+                suspendedDuringCall: false,
+                detail: "Insufficient Memory",
+                backgroundRetriesRemaining: 2,
+                freshGPURetryUsed: true,
+                alreadyForcedCPU: false
+            ) == .fallbackToCPU
+        )
+        #expect(
+            LlamaCPPRuntime.recoveryAction(
+                usedGPU: false,
+                wasReusedSession: false,
+                suspendedDuringCall: false,
+                detail: "invalid input batch",
+                backgroundRetriesRemaining: 2,
+                freshGPURetryUsed: true,
+                alreadyForcedCPU: true
+            ) == .fail
+        )
+
+        #expect(
+            LlamaCPPRuntime.formatProcessFailureMessage(
+                phase: "Prompt prefill",
+                status: -3,
+                detail: nil
+            ) == "Prompt prefill failed (code -3)."
+        )
+        #expect(
+            LlamaCPPRuntime.formatProcessFailureMessage(
+                phase: "Prompt prefill",
+                status: -3,
+                detail: "command buffer 0 failed with status 5"
+            ) == "Prompt prefill failed (code -3: command buffer 0 failed with status 5)."
+        )
+    }
+
+    @Test("LlamaForegroundExecutionGate suspends GPU calls during backgrounding and resumes or cancels cleanly")
+    func llamaForegroundExecutionGateLifecycle() async throws {
+        let center = NotificationCenter()
+        let gate = LlamaForegroundExecutionGate(
+            notificationCenter: center,
+            initialBackgroundCheck: { false }
+        )
+
+        let before = gate.currentSnapshot
+        #expect(!before.isSuspended)
+        try await gate.waitUntilActive()
+
+        center.post(name: UIApplication.willResignActiveNotification, object: nil)
+        let suspended = gate.currentSnapshot
+        #expect(suspended.isSuspended)
+        #expect(suspended.generation == before.generation + 1)
+
+        let resumeTask = Task {
+            try await gate.waitUntilActive()
+            return true
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        let resumed = try await resumeTask.value
+        #expect(resumed)
+        #expect(!gate.currentSnapshot.isSuspended)
+
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        let cancelTask = Task {
+            try await gate.waitUntilActive()
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        cancelTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            try await cancelTask.value
+        }
+    }
 }
