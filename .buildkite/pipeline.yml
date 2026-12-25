@@ -41,8 +41,13 @@ steps:
           print("Relocated workspace-state.json:", old, "->", cwd)
       PY
       fi
-      # Match .github/workflows/nightly.yml: use `archive` (skips buildActionMask=12 embedded SwiftLint phase)
-      # Note: AidokuTests on iOS Simulator is omitted because Packages/LlamaCPP llama.xcframework is device-only.
+      # Match .github/workflows/nightly.yml: SwiftLint runs in the dedicated step above,
+      # not inside Release archive (Buildkite GOLDEN_GATE preinstalls /opt/homebrew/bin/swiftlint,
+      # which otherwise triggers the embedded Xcode Run Script phase and scans .bk-cache/SourcePackages).
+      NO_LINT_BIN="$(mktemp -d)"
+      printf '#!/bin/sh\necho "Skipping embedded SwiftLint in Release archive (covered by dedicated SwiftLint step)"\n' > "$$NO_LINT_BIN/swiftlint"
+      chmod +x "$$NO_LINT_BIN/swiftlint"
+      export PATH="$$NO_LINT_BIN:$$PATH"
       rm -rf build/Aidoku.xcarchive
       xcodebuild \
         -project Aidoku.xcodeproj \
@@ -57,3 +62,5 @@ steps:
         CODE_SIGNING_REQUIRED=NO \
         CODE_SIGN_IDENTITY="" \
         archive
+      test -d build/Aidoku.xcarchive/Products/Applications/Aidoku.app
+      echo "Verified Aidoku.app bundle inside Aidoku.xcarchive"
