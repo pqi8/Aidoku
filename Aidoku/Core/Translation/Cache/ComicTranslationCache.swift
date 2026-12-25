@@ -84,12 +84,20 @@ actor ComicTranslationCache {
         syncSnapshot.get(key)
     }
 
-    /// Returns `true` if a cached entry exists in memory or on disk without reading or decoding disk payloads.
+    /// Returns `true` if a non-empty cached entry exists in memory or on disk without reading or decoding disk payloads.
     func hasResult(forKey key: String) -> Bool {
         if memoryCache[key] != nil {
             return true
         }
-        return FileManager.default.fileExists(atPath: fileURL(forKey: key).path)
+        let url = fileURL(forKey: key)
+        guard
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+            values.isRegularFile == true,
+            (values.fileSize ?? 0) > 0
+        else {
+            return false
+        }
+        return true
     }
 
     /// Returns a cached translation result from memory or disk, updating LRU order on hit.

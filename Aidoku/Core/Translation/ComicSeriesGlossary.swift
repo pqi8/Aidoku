@@ -62,7 +62,7 @@ actor ComicSeriesGlossary {
     )
     private static let honorificRegex: NSRegularExpression? = {
         let pattern = honorificTerms
-            .sorted { $0.count > $1.count }
+            .sorted { $0.count != $1.count ? $0.count > $1.count : $0 < $1 }
             .map { NSRegularExpression.escapedPattern(for: $0) }
             .joined(separator: "|")
         return try? NSRegularExpression(pattern: #"\b(?:\#(pattern))\b"#)
@@ -185,6 +185,14 @@ actor ComicSeriesGlossary {
             insertMemory(decoded, forKey: key)
             return decoded
         }
+        let legacyURL = legacyFileURL(forKey: key)
+        if legacyURL != url,
+           let data = try? Data(contentsOf: legacyURL),
+           let decoded = try? decoder.decode(StoredGlossary.self, from: data)
+        {
+            insertMemory(decoded, forKey: key)
+            return decoded
+        }
         let empty = StoredGlossary(termCounts: [:], updatedAt: Date())
         insertMemory(empty, forKey: key)
         return empty
@@ -235,7 +243,19 @@ actor ComicSeriesGlossary {
         return "\(stem)-\(hashSuffix).json"
     }
 
+    nonisolated static func legacyStorageFilename(forKey key: String) -> String {
+        let safe = key.unicodeScalars.map { scalar -> String in
+            CharacterSet.alphanumerics.contains(scalar) ? String(scalar) : "_"
+        }.joined()
+        let truncated = String(safe.prefix(80))
+        return "\(truncated).json"
+    }
+
     private func fileURL(forKey key: String) -> URL {
         directoryURL.appendingPathComponent(Self.storageFilename(forKey: key), isDirectory: false)
+    }
+
+    private func legacyFileURL(forKey key: String) -> URL {
+        directoryURL.appendingPathComponent(Self.legacyStorageFilename(forKey: key), isDirectory: false)
     }
 }

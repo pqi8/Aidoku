@@ -21,6 +21,13 @@ actor ComicTranslationService {
         let mangaGenres: [String]
     }
 
+    private struct CachedPreExtractedOCR {
+        let page: KoreanComicOCR.ExtractedPage
+        let chapterKey: String
+        let languageHint: String?
+        let readingRightToLeft: Bool
+    }
+
     private static let maxChapterHistoryEntries = 12
     private static let maxChapterHistoryLines = 5
     private static let maxChapterHistoryPairs = 20
@@ -44,8 +51,9 @@ actor ComicTranslationService {
     private var chapterHistoryOrder: [String] = []
     private var chapterSeriesMetadata: [String: ChapterSeriesMetadata] = [:]
     private var chapterSeriesMetadataOrder: [String] = []
-    private var preExtractedOCR: [String: KoreanComicOCR.ExtractedPage] = [:]
+    private var preExtractedOCR: [String: CachedPreExtractedOCR] = [:]
     private var preExtractedOCROrder: [String] = []
+    private var preExtractedGeneration: UInt64 = 0
 
     init(
         cache: ComicTranslationCache = .shared,
@@ -98,17 +106,22 @@ actor ComicTranslationService {
     ) async -> [String] {
         guard !Task.isCancelled else { return [] }
         let chapterKey = chapterIdentifier ?? Self.deriveChapterKey(from: pageIdentifier)
+        let hint = await languageLock.effectiveLanguageHint(
+            for: chapterKey,
+            explicitChapterLanguage: chapterLanguage
+        )
+        guard !Task.isCancelled else { return [] }
         let extracted: KoreanComicOCR.ExtractedPage
-        if let cached = preExtractedOCR[pageIdentifier] {
+        if let cached = preExtractedOCR[pageIdentifier],
+           cached.chapterKey == chapterKey,
+           cached.languageHint == hint,
+           cached.readingRightToLeft == readingRightToLeft
+        {
             preExtractedOCROrder.removeAll { $0 == pageIdentifier }
             preExtractedOCROrder.append(pageIdentifier)
-            extracted = cached
+            extracted = cached.page
         } else {
-            let hint = await languageLock.effectiveLanguageHint(
-                for: chapterKey,
-                explicitChapterLanguage: chapterLanguage
-            )
-            guard !Task.isCancelled else { return [] }
+            let generation = preExtractedGeneration
             guard let fresh = try? await KoreanComicOCR.extractPage(
                 from: image,
                 chapterLanguageHint: hint,
@@ -116,8 +129,16 @@ actor ComicTranslationService {
             ) else {
                 return []
             }
-            guard !Task.isCancelled else { return [] }
-            storePreExtractedOCR(fresh, forKey: pageIdentifier)
+            guard !Task.isCancelled, generation == preExtractedGeneration else { return [] }
+            storePreExtractedOCR(
+                CachedPreExtractedOCR(
+                    page: fresh,
+                    chapterKey: chapterKey,
+                    languageHint: hint,
+                    readingRightToLeft: readingRightToLeft
+                ),
+                forKey: pageIdentifier
+            )
             extracted = fresh
         }
         return extracted.bubbles.prefix(2).map { bubble in
@@ -160,7 +181,10 @@ actor ComicTranslationService {
         chapterHistory.removeValue(forKey: trimmed)
         chapterPairHistory.removeValue(forKey: trimmed)
         chapterHistoryOrder.removeAll { $0 == trimmed }
-        let stalePreExtractedKeys = preExtractedOCR.keys.filter { Self.deriveChapterKey(from: $0) == trimmed }
+        preExtractedGeneration &+= 1
+        let stalePreExtractedKeys = preExtractedOCR.compactMap { key, entry -> String? in
+            (entry.chapterKey == trimmed || Self.deriveChapterKey(from: key) == trimmed) ? key : nil
+        }
         for staleKey in stalePreExtractedKeys {
             preExtractedOCR.removeValue(forKey: staleKey)
             preExtractedOCROrder.removeAll { $0 == staleKey }
@@ -201,7 +225,13 @@ actor ComicTranslationService {
             explicitChapterLanguage: context.chapterLanguage
         )
         let extracted: KoreanComicOCR.ExtractedPage
-        if !forceRefresh, let cachedOCR = consumePreExtractedOCR(forKey: context.pageIdentifier) {
+        if !forceRefresh,
+           let cachedOCR = consumePreExtractedOCR(
+               forKey: context.pageIdentifier,
+               languageHint: effectiveLanguageHint,
+               readingRightToLeft: context.readingRightToLeft
+           )
+        {
             extracted = cachedOCR
         } else {
             extracted = try await KoreanComicOCR.extractPage(
@@ -235,7 +265,7 @@ actor ComicTranslationService {
         let recentPairs = recentBilingualPairs(forChapterKey: chapterKey)
         let previousLines = context.previousBubbles.isEmpty ? recentHistory : context.previousBubbles
         let previousPairs = context.previousPairs.isEmpty ? recentPairs : context.previousPairs
-        let registeredMeta = chapterSeriesMetadata[chapterKey]
+        let registeredMeta = seriesMetadata(forChapterKey: chapterKey)
         let resolvedMangaId = context.mangaIdentifier ?? registeredMeta?.mangaIdentifier ?? chapterKey
         let resolvedTitle = context.mangaTitle ?? registeredMeta?.mangaTitle
         let resolvedGenres = context.mangaGenres.isEmpty ? (registeredMeta?.mangaGenres ?? []) : context.mangaGenres
@@ -481,7 +511,9 @@ actor ComicTranslationService {
         mode: TranslationEngineMode,
         sourceLanguage: String = "auto"
     ) async {
-        _ = consumePreExtractedOCR(forKey: pageIdentifier)
+        preExtractedGeneration &+= 1
+        preExtractedOCROrder.removeAll { $0 == pageIdentifier }
+        preExtractedOCR.removeValue(forKey: pageIdentifier)
         let (primary, fallback) = resolveEngines(for: mode)
         let primaryKey = ComicTranslationCache.makeCacheKey(
             pageIdentifier: pageIdentifier,
@@ -567,7 +599,7 @@ actor ComicTranslationService {
             return 0
         }
 
-        let meta = chapterSeriesMetadata[chapterKey]
+        let meta = seriesMetadata(forChapterKey: chapterKey)
         let seriesKey = meta?.mangaIdentifier ?? chapterKey
         let glossary = await seriesGlossary.terms(forSeriesKey: seriesKey)
         let priorScenePairs = Array(
@@ -632,8 +664,15 @@ actor ComicTranslationService {
         return updatedCount
     }
 
-    private func storePreExtractedOCR(_ page: KoreanComicOCR.ExtractedPage, forKey key: String) {
-        preExtractedOCR[key] = page
+    private func seriesMetadata(forChapterKey chapterKey: String) -> ChapterSeriesMetadata? {
+        guard let metadata = chapterSeriesMetadata[chapterKey] else { return nil }
+        chapterSeriesMetadataOrder.removeAll { $0 == chapterKey }
+        chapterSeriesMetadataOrder.append(chapterKey)
+        return metadata
+    }
+
+    private func storePreExtractedOCR(_ entry: CachedPreExtractedOCR, forKey key: String) {
+        preExtractedOCR[key] = entry
         preExtractedOCROrder.removeAll { $0 == key }
         preExtractedOCROrder.append(key)
         while preExtractedOCROrder.count > Self.maxPreExtractedOCREntries, !preExtractedOCROrder.isEmpty {
@@ -642,9 +681,20 @@ actor ComicTranslationService {
         }
     }
 
-    private func consumePreExtractedOCR(forKey key: String) -> KoreanComicOCR.ExtractedPage? {
+    private func consumePreExtractedOCR(
+        forKey key: String,
+        languageHint: String?,
+        readingRightToLeft: Bool
+    ) -> KoreanComicOCR.ExtractedPage? {
         preExtractedOCROrder.removeAll { $0 == key }
-        return preExtractedOCR.removeValue(forKey: key)
+        guard
+            let entry = preExtractedOCR.removeValue(forKey: key),
+            entry.languageHint == languageHint,
+            entry.readingRightToLeft == readingRightToLeft
+        else {
+            return nil
+        }
+        return entry.page
     }
 
     private func recentLines(forChapterKey chapterKey: String) -> [String] {

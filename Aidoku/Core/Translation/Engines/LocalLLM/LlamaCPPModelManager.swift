@@ -1112,12 +1112,13 @@ extension LlamaCPPRuntime {
     ) -> Int? {
         guard !bytes.isEmpty, !stopSequences.isEmpty, maxStopLength > 0 else { return nil }
         let clampedPrevious = min(max(0, previousByteCount), bytes.count)
-        let searchStart = max(0, clampedPrevious - maxStopLength + 1)
         var earliestMatch: Int?
 
         for stop in stopSequences where !stop.isEmpty {
             let stopLen = stop.count
             guard bytes.count >= stopLen else { continue }
+            let effectiveWindow = max(maxStopLength, stopLen)
+            let searchStart = max(0, clampedPrevious - effectiveWindow + 1)
             let maxStart = bytes.count - stopLen
             guard searchStart <= maxStart else { continue }
             let firstByte = stop[0]
@@ -1151,23 +1152,54 @@ extension LlamaCPPRuntime {
         if let exact = String(bytes: bytes, encoding: .utf8) {
             return exact
         }
-        // Only trim trailing incomplete multi-byte UTF-8 sequences (bytes >= 0x80),
-        // never stripping valid trailing ASCII bytes around an interior malformed byte.
-        var trailingHighBytes = 0
-        while trailingHighBytes < min(3, bytes.count),
-              bytes[bytes.count - 1 - trailingHighBytes] >= 0x80
-        {
-            trailingHighBytes += 1
+        // Trim only a genuine trailing incomplete multi-byte UTF-8 sequence (lead byte + 0...2
+        // continuation bytes whose expected UTF-8 length exceeds the available trailing bytes),
+        // never stripping valid trailing multi-byte characters or ASCII around interior errors.
+        let trailingTrim = incompleteTrailingUTF8ByteCount(in: bytes)
+        let candidate = trailingTrim > 0 ? Array(bytes.dropLast(trailingTrim)) : bytes
+        if candidate.isEmpty {
+            return ""
         }
-        if trailingHighBytes > 0 {
-            for trimCount in 1...trailingHighBytes {
-                if let partial = String(bytes: bytes.dropLast(trimCount), encoding: .utf8) {
-                    return partial
-                }
-            }
+        if let decoded = String(bytes: candidate, encoding: .utf8) {
+            return decoded
         }
         // swiftlint:disable:next optional_data_string_conversion
-        return String(decoding: bytes, as: UTF8.self)
+        return String(decoding: candidate, as: UTF8.self)
+    }
+
+    private static func incompleteTrailingUTF8ByteCount(in bytes: [UInt8]) -> Int {
+        guard !bytes.isEmpty else { return 0 }
+        var continuationCount = 0
+        var index = bytes.count - 1
+        while continuationCount < 3, index >= 0, (bytes[index] & 0xC0) == 0x80 {
+            continuationCount += 1
+            index -= 1
+        }
+        guard index >= 0 else { return 0 }
+        let lead = bytes[index]
+        let expectedLength: Int
+        switch lead {
+            case 0xC2...0xDF:
+                expectedLength = 2
+            case 0xE0...0xEF:
+                expectedLength = 3
+            case 0xF0...0xF4:
+                expectedLength = 4
+            default:
+                return 0
+        }
+        if continuationCount >= 1 {
+            let nextByte = bytes[index + 1]
+            if (lead == 0xE0 && nextByte < 0xA0)
+                || (lead == 0xED && nextByte >= 0xA0)
+                || (lead == 0xF0 && nextByte < 0x90)
+                || (lead == 0xF4 && nextByte >= 0x90)
+            {
+                return 0
+            }
+        }
+        let availableLength = continuationCount + 1
+        return availableLength < expectedLength ? availableLength : 0
     }
 }
 

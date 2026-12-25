@@ -232,6 +232,8 @@ final class ChapterTranslationRunner {
                 case .cancelled:
                     return
                 case let .blocking(state):
+                    lookaheadPrefetchTask?.cancel()
+                    lookaheadPrefetchTask = nil
                     publishProgress(completed: completedIndices.count, total: imagePages.count, isRunning: false)
                     runTask = nil
                     onBlockingState?(state)
@@ -240,6 +242,8 @@ final class ChapterTranslationRunner {
                     consecutiveFailures += 1
                     let isUnreachableRemote = mode == .remoteLLM && message.contains("Cannot reach server")
                     if isUnreachableRemote || consecutiveFailures >= 2 {
+                        lookaheadPrefetchTask?.cancel()
+                        lookaheadPrefetchTask = nil
                         publishProgress(completed: completedIndices.count, total: imagePages.count, isRunning: false)
                         runTask = nil
                         onBlockingState?(.failed(message))
@@ -260,6 +264,8 @@ final class ChapterTranslationRunner {
         }
 
         guard !Task.isCancelled, activeRunKey == runKey else { return }
+        lookaheadPrefetchTask?.cancel()
+        lookaheadPrefetchTask = nil
         isCompletedForActiveRun = completedIndices.count == imagePages.count
         publishProgress(completed: completedIndices.count, total: imagePages.count, isRunning: false)
         runTask = nil

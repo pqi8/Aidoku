@@ -310,11 +310,17 @@ actor ComicTranslationQueue {
         let continuation: CheckedContinuation<Void, Error>
     }
 
+    private static let maxRetiredTickets = 256
+
     private var isRunning = false
     private var activeTicketID: UUID?
     private var nextSequence: UInt64 = 0
     private var waiters: [Waiter] = []
     private var promotedPriorities: [UUID: ComicTranslationScheduler.Priority] = [:]
+    private var retiredTickets: Set<UUID> = []
+    private var retiredTicketOrder: [UUID] = []
+
+    var pendingPromotionCount: Int { promotedPriorities.count }
 
     init() {}
 
@@ -335,7 +341,7 @@ actor ComicTranslationQueue {
     }
 
     func promote(ticketID: UUID, to priority: ComicTranslationScheduler.Priority) {
-        if activeTicketID == ticketID {
+        if activeTicketID == ticketID || retiredTickets.contains(ticketID) {
             return
         }
         if let index = waiters.firstIndex(where: { $0.ticketID == ticketID }) {
@@ -354,14 +360,29 @@ actor ComicTranslationQueue {
     }
 
     func clearTicket(_ ticketID: UUID) {
+        retireTicket(ticketID)
+    }
+
+    private func retireTicket(_ ticketID: UUID?) {
+        guard let ticketID else { return }
         promotedPriorities.removeValue(forKey: ticketID)
+        if retiredTickets.insert(ticketID).inserted {
+            retiredTicketOrder.append(ticketID)
+            while retiredTicketOrder.count > Self.maxRetiredTickets, !retiredTicketOrder.isEmpty {
+                let evicted = retiredTicketOrder.removeFirst()
+                retiredTickets.remove(evicted)
+            }
+        }
     }
 
     private func acquire(
         priority: ComicTranslationScheduler.Priority,
         ticketID: UUID?
     ) async throws {
-        try Task.checkCancellation()
+        if Task.isCancelled {
+            retireTicket(ticketID)
+            throw CancellationError()
+        }
         let effectivePriority: ComicTranslationScheduler.Priority
         if let ticketID, let promoted = promotedPriorities.removeValue(forKey: ticketID) {
             effectivePriority = max(priority, promoted)
@@ -378,7 +399,14 @@ actor ComicTranslationQueue {
         let waiterID = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let finalPriority: ComicTranslationScheduler.Priority
+                if let ticketID, let latePromoted = promotedPriorities.removeValue(forKey: ticketID) {
+                    finalPriority = max(effectivePriority, latePromoted)
+                } else {
+                    finalPriority = effectivePriority
+                }
                 if Task.isCancelled {
+                    retireTicket(ticketID)
                     continuation.resume(throwing: CancellationError())
                     return
                 }
@@ -394,7 +422,7 @@ actor ComicTranslationQueue {
                     Waiter(
                         id: waiterID,
                         ticketID: ticketID,
-                        priority: effectivePriority,
+                        priority: finalPriority,
                         sequence: sequence,
                         continuation: continuation
                     )
@@ -408,6 +436,7 @@ actor ComicTranslationQueue {
     }
 
     private func release() {
+        retireTicket(activeTicketID)
         guard !waiters.isEmpty else {
             isRunning = false
             activeTicketID = nil
@@ -430,6 +459,7 @@ actor ComicTranslationQueue {
     private func cancelWaiter(id: UUID) {
         guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
         let waiter = waiters.remove(at: index)
+        retireTicket(waiter.ticketID)
         waiter.continuation.resume(throwing: CancellationError())
     }
 }

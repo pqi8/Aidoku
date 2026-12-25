@@ -507,3 +507,242 @@ import Testing
         #expect(manager.lastError == nil)
     }
 }
+
+@Suite struct ComicTranslationHardeningRegressionTests {
+    private actor AsyncGate {
+        private var isOpen = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func wait() async {
+            if isOpen { return }
+            await withCheckedContinuation { continuation in
+                if isOpen {
+                    continuation.resume()
+                } else {
+                    waiters.append(continuation)
+                }
+            }
+        }
+
+        func open() {
+            isOpen = true
+            let pending = waiters
+            waiters.removeAll()
+            for waiter in pending {
+                waiter.resume()
+            }
+        }
+    }
+
+    @available(iOS 18.0, *)
+    @Test("ComicSeriesGlossary reads legacy unhashed glossary files and upgrades on write")
+    func seriesGlossaryLegacyReadFallbackAndUpgrade() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ComicGlossaryLegacy-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let seriesKey = "legacy-source|series-42"
+        let legacyURL = tempDir.appendingPathComponent(
+            ComicSeriesGlossary.legacyStorageFilename(forKey: seriesKey),
+            isDirectory: false
+        )
+        let hashedURL = tempDir.appendingPathComponent(
+            ComicSeriesGlossary.storageFilename(forKey: seriesKey),
+            isDirectory: false
+        )
+        #expect(legacyURL != hashedURL)
+
+        let legacyPayload = #"{"termCounts":{"Haena":4,"Oppa":2},"updatedAt":0}"#
+        try Data(legacyPayload.utf8).write(to: legacyURL, options: .atomic)
+
+        let reader = ComicSeriesGlossary(directoryURL: tempDir)
+        let legacyTerms = await reader.terms(forSeriesKey: seriesKey)
+        #expect(legacyTerms.contains("Haena"))
+        #expect(legacyTerms.contains("Oppa"))
+        #expect(!FileManager.default.fileExists(atPath: hashedURL.path))
+
+        await reader.recordTranslatedLines(
+            ["Listen to me, Team Leader!", "Wait up, Minho.", "Stop, Minho!"],
+            forSeriesKey: seriesKey
+        )
+        #expect(FileManager.default.fileExists(atPath: hashedURL.path))
+
+        let upgradedReader = ComicSeriesGlossary(directoryURL: tempDir)
+        let upgradedTerms = await upgradedReader.terms(forSeriesKey: seriesKey)
+        #expect(upgradedTerms.contains("Haena"))
+        #expect(upgradedTerms.contains("Oppa"))
+        #expect(upgradedTerms.contains("Team Leader"))
+        #expect(upgradedTerms.contains("Minho"))
+    }
+
+    @Test("LlamaCPPRuntime decodeUTF8 preserves valid trailing multi-byte UTF-8 and handles boundary stops")
+    func llamaUTF8EdgeCasesAndStopBoundaries() {
+        #expect(LlamaCPPRuntime.decodeUTF8([]).isEmpty)
+        #expect(LlamaCPPRuntime.decodeUTF8([0xC3]).isEmpty)
+        #expect(LlamaCPPRuntime.decodeUTF8([0x80]) == "\u{FFFD}")
+
+        // Valid trailing 2/3/4-byte UTF-8 characters must survive an interior invalid byte.
+        let withTwoByte: [UInt8] = Array("Hi".utf8) + [0xFF] + Array("é".utf8)
+        #expect(LlamaCPPRuntime.decodeUTF8(withTwoByte) == "Hi\u{FFFD}é")
+
+        let withThreeByte: [UInt8] = Array("Hi".utf8) + [0xFF] + Array("안".utf8)
+        #expect(LlamaCPPRuntime.decodeUTF8(withThreeByte) == "Hi\u{FFFD}안")
+
+        let withFourByte: [UInt8] = Array("Hi".utf8) + [0xFF] + Array("😀".utf8)
+        #expect(LlamaCPPRuntime.decodeUTF8(withFourByte) == "Hi\u{FFFD}😀")
+
+        // Truncated 4-byte emoji at buffer end is trimmed cleanly (with or without interior invalid byte).
+        let truncatedEmoji = Array("ok😀".utf8.dropLast())
+        #expect(LlamaCPPRuntime.decodeUTF8(truncatedEmoji) == "ok")
+
+        let interiorAndTruncated: [UInt8] = Array("Hi".utf8) + [0xFF] + Array("안".utf8.dropLast())
+        #expect(LlamaCPPRuntime.decodeUTF8(interiorAndTruncated) == "Hi\u{FFFD}")
+
+        // Overlong UTF-8 lead prefix is not misclassified as an incomplete valid sequence.
+        let overlongPrefix: [UInt8] = Array("a".utf8) + [0xE0, 0x80]
+        #expect(LlamaCPPRuntime.decodeUTF8(overlongPrefix).hasPrefix("a"))
+
+        // Multi-byte UTF-8 stop sequence split mid-character across chunk boundary, even with undersized maxStopLength.
+        let hyStop = Array("<\u{FF5C}hy_EOT\u{FF5C}>".utf8)
+        let prefix = Array("Hola".utf8)
+        let splitPoint = 2
+        let firstChunk = prefix + Array(hyStop.prefix(splitPoint))
+        #expect(
+            LlamaCPPRuntime.earliestStopMatchIndex(
+                in: firstChunk,
+                previousByteCount: 0,
+                stopSequences: [hyStop],
+                maxStopLength: 4
+            ) == nil
+        )
+        let fullBytes = firstChunk + Array(hyStop.dropFirst(splitPoint))
+        let matchIndex = LlamaCPPRuntime.earliestStopMatchIndex(
+            in: fullBytes,
+            previousByteCount: firstChunk.count,
+            stopSequences: [hyStop],
+            maxStopLength: 4
+        )
+        #expect(matchIndex == prefix.count)
+    }
+
+    @available(iOS 18.0, *)
+    @Test("ComicTranslationQueue cancels queued waiters cleanly and ignores late promotions after ticket retirement")
+    func queueCancellationAndRetiredPromotionSafety() async throws {
+        let queue = ComicTranslationQueue()
+        let holderStarted = AsyncGate()
+        let releaseHolder = AsyncGate()
+
+        let holderTicket = UUID()
+        let holderTask = Task {
+            try await queue.withPermit(priority: .preload, ticketID: holderTicket) {
+                await holderStarted.open()
+                await releaseHolder.wait()
+            }
+        }
+        await holderStarted.wait()
+
+        let cancelledTicket = UUID()
+        let cancelledTask = Task {
+            try await queue.withPermit(priority: .preload, ticketID: cancelledTicket) {
+                Issue.record("Cancelled queued waiter must not run operation")
+            }
+        }
+        try await Task.sleep(for: .milliseconds(15))
+        cancelledTask.cancel()
+
+        await #expect(throws: CancellationError.self) {
+            try await cancelledTask.value
+        }
+
+        // Late promote after waiter cancellation must not leak into promotedPriorities.
+        await queue.promote(ticketID: cancelledTicket, to: .visible)
+        #expect(await queue.pendingPromotionCount == 0)
+
+        let nextRan = AsyncGate()
+        let nextTicket = UUID()
+        let nextTask = Task {
+            try await queue.withPermit(priority: .preload, ticketID: nextTicket) {
+                await nextRan.open()
+            }
+        }
+
+        await releaseHolder.open()
+        try await holderTask.value
+        try await nextTask.value
+        await nextRan.wait()
+
+        // Late promote after completion or clearTicket must also not leak.
+        await queue.promote(ticketID: holderTicket, to: .visible)
+        await queue.promote(ticketID: nextTicket, to: .visible)
+        let clearedTicket = UUID()
+        await queue.clearTicket(clearedTicket)
+        await queue.promote(ticketID: clearedTicket, to: .visible)
+        #expect(await queue.pendingPromotionCount == 0)
+    }
+
+    @Test("ComicTranslationCache hasResult ignores zero-byte files on disk")
+    func cacheHasResultRejectsEmptyDiskFiles() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ComicCacheEmpty-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let cache = ComicTranslationCache(directoryURL: tempDir)
+        let key = "empty-entry-key"
+        let emptyFile = tempDir.appendingPathComponent("\(key).json", isDirectory: false)
+        try Data().write(to: emptyFile)
+
+        #expect(await !cache.hasResult(forKey: key))
+    }
+
+    @Test("RemoteLLMServerManager resets isRefreshing on thrown errors and cancellation")
+    @MainActor
+    func remoteServerManagerErrorAndCancellationReset() async {
+        let failStarted = AsyncGate()
+        let resumeFail = AsyncGate()
+        struct BoomError: LocalizedError {
+            var errorDescription: String? { "boom" }
+        }
+
+        let manager = RemoteLLMServerManager { baseURL, _, _ in
+            if baseURL.contains("stale-fail") {
+                await failStarted.open()
+                await resumeFail.wait()
+                throw BoomError()
+            }
+            if baseURL.contains("cancel") {
+                throw CancellationError()
+            }
+            if baseURL.contains("fail") {
+                throw BoomError()
+            }
+            return [RemoteLLMModelInfo(name: "ok-model", sizeBytes: nil, parameterSize: nil)]
+        }
+
+        let staleFailTask = Task {
+            await manager.refreshModels(serverURL: "http://stale-fail.local:11434")
+        }
+        await failStarted.wait()
+        #expect(manager.isRefreshing)
+
+        _ = await manager.refreshModels(serverURL: "http://ok.local:11434")
+        await resumeFail.open()
+        _ = await staleFailTask.value
+
+        #expect(!manager.isRefreshing)
+        #expect(manager.isReachable == true)
+        #expect(manager.lastError == nil)
+        #expect(manager.availableModels.map(\.name) == ["ok-model"])
+
+        _ = await manager.refreshModels(serverURL: "http://cancel.local:11434")
+        #expect(!manager.isRefreshing)
+        #expect(manager.availableModels.map(\.name) == ["ok-model"])
+
+        _ = await manager.refreshModels(serverURL: "http://fail.local:11434")
+        #expect(!manager.isRefreshing)
+        #expect(manager.isReachable == false)
+        #expect(manager.lastError == "boom")
+        #expect(manager.availableModels.isEmpty)
+    }
+}
