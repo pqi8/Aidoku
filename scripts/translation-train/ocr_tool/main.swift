@@ -84,13 +84,25 @@ private let portugueseStopwords: Set<String> = [
 ]
 private let spanishSpecificChars: Set<Character> = Set("¿¡ñÑ")
 
-private func bestHypotheses(for text: String) -> (topLang: NLLanguage?, es: Double, pt: Double, en: Double) {
+private struct LanguageHypotheses {
+    let topLang: NLLanguage?
+    let es: Double
+    let pt: Double
+    let en: Double
+}
+
+private func bestHypotheses(for text: String) -> LanguageHypotheses {
     let rec = NLLanguageRecognizer()
     rec.languageConstraints = [.spanish, .english, .portuguese, .french, .italian, .indonesian]
     rec.processString(text)
     let h = rec.languageHypotheses(withMaximum: 6)
     let top = h.max(by: { $0.value < $1.value })?.key
-    return (top, h[.spanish] ?? 0, h[.portuguese] ?? 0, h[.english] ?? 0)
+    return LanguageHypotheses(
+        topLang: top,
+        es: h[.spanish] ?? 0,
+        pt: h[.portuguese] ?? 0,
+        en: h[.english] ?? 0
+    )
 }
 
 func detectLatinLanguage(_ bubbles: [String]) -> String {

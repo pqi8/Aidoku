@@ -44,7 +44,18 @@ enum ComicLanguageDetector {
         options: [.caseInsensitive]
     )
     private static let pirateWatermarkRegex = try? NSRegularExpression(
-        pattern: #"(?:뉴엑스툰|뉴엑스톤|뉴엑스분|뉴엑스|뉴역스|뉴액|엑스톤|뉴욕스토|뉴토끼|마나토끼|블랙툰|툰코|호두코믹스|짬툰|잡툰|구글\s*검색|(?:가장\s*(?:빠른|빠라|다른|마른|나는)\s*)?(?:\d*\s*(?:웹|업|맵)[툰문통분]\s*(?:[제세]?\s*공\s*[사자시]이?트?|[제세]공사)|입문\s*(?:[제세]\s*공\s*[사자]이?트?|공사이)|남은\s*공[사자]이?트)|(?:웹|맵)[툰문통분]\s*(?:왕국|장국)(?:[가-힣]*\s*\d*%?)?|무료\s*웹툰|웹툰\s*미리보기|최신화\s*업데이트[!?.]*|지금\s*바로\s*여기서\s*읽어보세요[!?.]*|야툰|늑대닷컴|newxtoon\d*|wxtoor\w*|(?:(?:https?|htp?s|hups|hi\s*ips):(?://)?\s*)?(?:new\s*tok[a-z0-9@._-]*|nextok[a-z0-9@._-]*|neintok[a-z0-9@._-]*|inemto[a-z0-9@._-]*|nemionito[a-z0-9:._-]*|wnentoki[a-z0-9,\s._‚-]*|ji\s*aes\.com[a-z]?)|manatoki\d*|blacktoon\d*|toonkor\d*|toontop|toonily|manhwa18|manga18fx(?:\.[a-z]+)?|submanhwa\.com\*?|¡?lee\s+en\s+[np]uestra\s+web!?|read\s+webtoons?\s*(?:&|and)\s*(?:korean\s+)?manhwa\s+in\s+english\s+online\s+free|manhwaweb|templescan\w*|yugenmangas|olympusscan\w*|lectormanga|falco\s*scan|lust\s+uchuujin|thanks\s+for\s+visiting\s+and\s+reading|manga\s*[-–—]\s*manhua\s*[-–—]\s*manhwa)"#,
+        pattern: [
+            #"(?:뉴엑스툰|뉴엑스톤|뉴엑스분|뉴엑스|뉴역스|뉴액|엑스톤|뉴욕스토|뉴토끼|마나토끼|블랙툰|툰코|호두코믹스|짬툰|잡툰|구글\s*검색|"#,
+            #"(?:가장\s*(?:빠른|빠라|다른|마른|나는)\s*)?(?:\d*\s*(?:웹|업|맵)[툰문통분]\s*(?:[제세]?\s*공\s*[사자시]이?트?|[제세]공사)|"#,
+            #"입문\s*(?:[제세]\s*공\s*[사자]이?트?|공사이)|남은\s*공[사자]이?트)|(?:웹|맵)[툰문통분]\s*(?:왕국|장국)(?:[가-힣]*\s*\d*%?)?|"#,
+            #"무료\s*웹툰|웹툰\s*미리보기|최신화\s*업데이트[!?.]*|지금\s*바로\s*여기서\s*읽어보세요[!?.]*|야툰|늑대닷컴|newxtoon\d*|wxtoor\w*|"#,
+            #"(?:(?:https?|htp?s|hups|hi\s*ips):(?://)?\s*)?(?:new\s*tok[a-z0-9@._-]*|nextok[a-z0-9@._-]*|neintok[a-z0-9@._-]*|"#,
+            #"inemto[a-z0-9@._-]*|nemionito[a-z0-9:._-]*|wnentoki[a-z0-9,\s._‚-]*|ji\s*aes\.com[a-z]?)|"#,
+            #"manatoki\d*|blacktoon\d*|toonkor\d*|toontop|toonily|manhwa18|manga18fx(?:\.[a-z]+)?|submanhwa\.com\*?|"#,
+            #"¡?lee\s+en\s+[np]uestra\s+web!?|read\s+webtoons?\s*(?:&|and)\s*(?:korean\s+)?manhwa\s+in\s+english\s+online\s+free|"#,
+            #"manhwaweb|templescan\w*|yugenmangas|olympusscan\w*|lectormanga|falco\s*scan|lust\s+uchuujin|"#,
+            #"thanks\s+for\s+visiting\s+and\s+reading|manga\s*[-–—]\s*manhua\s*[-–—]\s*manhwa)"#
+        ].joined(),
         options: [.caseInsensitive]
     )
     private static let standaloneWatermarkLogoRegex = try? NSRegularExpression(
@@ -52,7 +63,17 @@ enum ComicLanguageDetector {
         options: [.caseInsensitive]
     )
     private static let inlineWatermarkRegex = try? NSRegularExpression(
-        pattern: #"(?:(?:i?toon|toan|noo\.?|noc|pru)\s*)?[(\[《{]?(?:뉴엑스[툰톤분]?|뉴엑스|뉴역스|뉴액|엑스톤|뉴욕스토|뉴토끼|마나토끼|블랙툰|툰코|호두코믹스|짬툰|잡툰|(?:가장\s*(?:빠른|빠라|다른|마른|나는)\s*)?(?:\d*\s*(?:웹|업|맵)[툰문통분]\s*(?:[제세]?\s*공\s*[사자시]이?트?|[제세]공사)|입문\s*(?:[제세]\s*공\s*[사자]이?트?|공사이)|남은\s*공[사자]이?트)|(?:웹|맵)[툰문통분]\s*(?:왕국|장국)(?:[가-힣]*\s*\d*%?)?|최신화\s*업데이트[!?.]*|지금\s*바로\s*여기서\s*읽어보세요[!?.]*|newxtoon\d*(?:\.[a-z]+)?|wxtoor\w*|(?:(?:https?|htp?s|hups|hi\s*ips):(?://)?\s*)?(?:new\s*tok[a-z0-9@._/-]*|nextok[a-z0-9@._/-]*|neintok[a-z0-9@._/-]*|inemto[a-z0-9@._/-]*|nemionito[a-z0-9:._-]*|wnentoki[a-z0-9,\s._‚-]*|ji\s*aes\.com[a-z]?)|manatoki\d*(?:\.[a-z]+)?|blacktoon\d*(?:\.[a-z]+)?|manga18fx(?:\.[a-z]+)?|submanhwa\.com\*?|¡?lee\s+en\s+[np]uestra\s+web!?|read\s+webtoons?\s*(?:&|and)\s*(?:korean\s+)?manhwa\s+in\s+english\s+online\s+free|thanks\s+for\s+visiting\s+and\s+reading|manga\s*[-–—]\s*manhua\s*[-–—]\s*manhwa)[)\]》}]?"#,
+        pattern: [
+            #"(?:(?:i?toon|toan|noo\.?|noc|pru)\s*)?[(\[《{]?(?:뉴엑스[툰톤분]?|뉴엑스|뉴역스|뉴액|엑스톤|뉴욕스토|뉴토끼|마나토끼|블랙툰|툰코|호두코믹스|짬툰|잡툰|"#,
+            #"(?:가장\s*(?:빠른|빠라|다른|마른|나는)\s*)?(?:\d*\s*(?:웹|업|맵)[툰문통분]\s*(?:[제세]?\s*공\s*[사자시]이?트?|[제세]공사)|"#,
+            #"입문\s*(?:[제세]\s*공\s*[사자]이?트?|공사이)|남은\s*공[사자]이?트)|(?:웹|맵)[툰문통분]\s*(?:왕국|장국)(?:[가-힣]*\s*\d*%?)?|"#,
+            #"최신화\s*업데이트[!?.]*|지금\s*바로\s*여기서\s*읽어보세요[!?.]*|newxtoon\d*(?:\.[a-z]+)?|wxtoor\w*|"#,
+            #"(?:(?:https?|htp?s|hups|hi\s*ips):(?://)?\s*)?(?:new\s*tok[a-z0-9@._/-]*|nextok[a-z0-9@._/-]*|neintok[a-z0-9@._/-]*|"#,
+            #"inemto[a-z0-9@._/-]*|nemionito[a-z0-9:._-]*|wnentoki[a-z0-9,\s._‚-]*|ji\s*aes\.com[a-z]?)|"#,
+            #"manatoki\d*(?:\.[a-z]+)?|blacktoon\d*(?:\.[a-z]+)?|manga18fx(?:\.[a-z]+)?|submanhwa\.com\*?|"#,
+            #"¡?lee\s+en\s+[np]uestra\s+web!?|read\s+webtoons?\s*(?:&|and)\s*(?:korean\s+)?manhwa\s+in\s+english\s+online\s+free|"#,
+            #"thanks\s+for\s+visiting\s+and\s+reading|manga\s*[-–—]\s*manhua\s*[-–—]\s*manhwa)[)\]》}]?"#
+        ].joined(),
         options: [.caseInsensitive]
     )
     private static let leadingAllCapsToonWatermarkRegex = try? NSRegularExpression(
@@ -84,7 +105,11 @@ enum ComicLanguageDetector {
         options: [.caseInsensitive]
     )
     private static let ocrSpanishInvertedExclamationRegex = try? NSRegularExpression(
-        pattern: #"(?:^|([.!?…]\s+))[Ii](no|s[ií]|qu[eé]|espera|mierda|vaya|vamos|claro|maldita|basta|c[aá]llate|cuidado|dios|carajo|joder|qu[eé]date|d[eé]jame|su[eé]ltame|para|oye|mira|te|lo|la|me|se|ya|ni|por|pero|as[ií])\b"#
+        pattern: [
+            #"(?:^|([.!?…]\s+))[Ii](no|s[ií]|qu[eé]|espera|mierda|vaya|vamos|claro|maldita|basta|"#,
+            #"c[aá]llate|cuidado|dios|carajo|joder|qu[eé]date|d[eé]jame|su[eé]ltame|"#,
+            #"para|oye|mira|te|lo|la|me|se|ya|ni|por|pero|as[ií])\b"#
+        ].joined()
     )
     private static let ocrSpanishDoubleBangIRegex = try? NSRegularExpression(
         pattern: #"¡[Il](s[ií]|no|qu[eé]|espera|mierda|vaya|vamos|claro|maldita|basta|c[aá]llate|cuidado|dios|carajo|joder|para|oye|mira)\b"#
