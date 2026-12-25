@@ -14,8 +14,8 @@ steps:
       swiftlint version
       swiftlint lint
 
-  - label: ":iphone: Xcode iOS Build (Aidoku Release)"
-    key: "xcode-build"
+  - label: ":iphone: Xcode iOS Archive (Aidoku Release)"
+    key: "xcode-archive"
     agents:
       queue: "aidoku"
     cache:
@@ -41,71 +41,19 @@ steps:
           print("Relocated workspace-state.json:", old, "->", cwd)
       PY
       fi
+      # Match .github/workflows/nightly.yml: use `archive` (skips buildActionMask=12 embedded SwiftLint phase)
+      # Note: AidokuTests on iOS Simulator is omitted because Packages/LlamaCPP llama.xcframework is device-only.
+      rm -rf build/Aidoku.xcarchive
       xcodebuild \
         -project Aidoku.xcodeproj \
         -scheme Aidoku \
         -configuration Release \
         -destination "generic/platform=iOS" \
+        -archivePath build/Aidoku.xcarchive \
         -skipPackagePluginValidation \
         -derivedDataPath "$(pwd)/.bk-cache/DerivedData-release" \
         -clonedSourcePackagesDirPath "$(pwd)/.bk-cache/SourcePackages" \
         CODE_SIGNING_ALLOWED=NO \
         CODE_SIGNING_REQUIRED=NO \
         CODE_SIGN_IDENTITY="" \
-        build
-
-  - label: ":test_tube: Xcode iOS Unit Tests (AidokuTests)"
-    key: "xcode-tests"
-    agents:
-      queue: "aidoku"
-    cache:
-      - ".bk-cache/DerivedData-test"
-      - ".bk-cache/SourcePackages"
-    command: |
-      set -euo pipefail
-      xcodebuild -version
-      swift --version
-      # Relocate cached SwiftPM workspace-state.json paths across per-VM checkout dirs
-      if [ -f .bk-cache/SourcePackages/workspace-state.json ]; then
-        python3 - <<'PY'
-      import os, re
-      p = ".bk-cache/SourcePackages/workspace-state.json"
-      cwd = os.getcwd()
-      with open(p, "r") as f:
-          s = f.read()
-      m = re.search(r'"([^"]+)/\.bk-cache/SourcePackages', s)
-      if m and m.group(1) != cwd:
-          old = m.group(1)
-          with open(p, "w") as f:
-              f.write(s.replace(old, cwd))
-          print("Relocated workspace-state.json:", old, "->", cwd)
-      PY
-      fi
-      SIM_UDID=$(python3 - <<'PY'
-      import json, subprocess, sys
-      data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
-      cands = []
-      for rt, devs in data.get("devices", {}).items():
-          if "iOS" not in rt:
-              continue
-          for d in devs:
-              if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-                  cands.append((rt, d["name"], d["udid"]))
-      if not cands:
-          sys.exit("No available iPhone simulator found")
-      cands.sort(reverse=True)
-      print(cands[0][2])
-      PY
-      )
-      echo "Selected iOS Simulator UDID: $$SIM_UDID"
-      xcodebuild \
-        -project Aidoku.xcodeproj \
-        -scheme Aidoku \
-        -configuration Debug \
-        -destination "platform=iOS Simulator,id=$$SIM_UDID" \
-        -skipPackagePluginValidation \
-        -derivedDataPath "$(pwd)/.bk-cache/DerivedData-test" \
-        -clonedSourcePackagesDirPath "$(pwd)/.bk-cache/SourcePackages" \
-        CODE_SIGNING_ALLOWED=NO \
-        CODE_SIGNING_REQUIRED=NO \
-        test
+        archive
