@@ -1,12 +1,19 @@
 steps:
-  - label: ":swift: SwiftLint"
-    key: "swiftlint"
+  - label: ":iphone: SwiftLint & Xcode iOS Archive (Aidoku Release)"
+    key: "ios-lint-and-archive"
     agents:
       queue: "aidoku"
+    cache:
+      size: "20g"
+      paths:
+        - ".bk-cache/DerivedData-release"
+        - ".bk-cache/SourcePackages"
     command: |
       set -euo pipefail
       xcodebuild -version
       swift --version
+
+      echo "--- :swift: SwiftLint"
       export PATH="$$PATH:/opt/homebrew/bin"
       if ! command -v swiftlint >/dev/null 2>&1; then
         HOMEBREW_NO_AUTO_UPDATE=1 brew install swiftlint
@@ -14,17 +21,7 @@ steps:
       swiftlint version
       swiftlint lint
 
-  - label: ":iphone: Xcode iOS Archive (Aidoku Release)"
-    key: "xcode-archive"
-    agents:
-      queue: "aidoku"
-    cache:
-      - ".bk-cache/DerivedData-release"
-      - ".bk-cache/SourcePackages"
-    command: |
-      set -euo pipefail
-      xcodebuild -version
-      swift --version
+      echo "--- :iphone: Xcode iOS Archive (Aidoku Release)"
       # Relocate cached SwiftPM workspace-state.json paths across per-VM checkout dirs
       if [ -f .bk-cache/SourcePackages/workspace-state.json ]; then
         python3 - <<'PY'
@@ -41,11 +38,11 @@ steps:
           print("Relocated workspace-state.json:", old, "->", cwd)
       PY
       fi
-      # Match .github/workflows/nightly.yml: SwiftLint runs in the dedicated step above,
+      # Match .github/workflows/nightly.yml: SwiftLint runs above,
       # not inside Release archive (Buildkite GOLDEN_GATE preinstalls /opt/homebrew/bin/swiftlint,
       # which otherwise triggers the embedded Xcode Run Script phase and scans .bk-cache/SourcePackages).
       NO_LINT_BIN="$(mktemp -d)"
-      printf '#!/bin/sh\necho "Skipping embedded SwiftLint in Release archive (covered by dedicated SwiftLint step)"\n' > "$$NO_LINT_BIN/swiftlint"
+      printf '#!/bin/sh\necho "Skipping embedded SwiftLint in Release archive (covered by SwiftLint above)"\n' > "$$NO_LINT_BIN/swiftlint"
       chmod +x "$$NO_LINT_BIN/swiftlint"
       export PATH="$$NO_LINT_BIN:$$PATH"
       rm -rf build/Aidoku.xcarchive
