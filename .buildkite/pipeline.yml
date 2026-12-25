@@ -2,9 +2,11 @@ steps:
   - label: ":swift: SwiftLint"
     key: "swiftlint"
     agents:
-      queue: "macos"
+      queue: "aidoku"
     command: |
       set -euo pipefail
+      xcodebuild -version
+      swift --version
       export PATH="$$PATH:/opt/homebrew/bin"
       if ! command -v swiftlint >/dev/null 2>&1; then
         HOMEBREW_NO_AUTO_UPDATE=1 brew install swiftlint
@@ -15,13 +17,30 @@ steps:
   - label: ":iphone: Xcode iOS Build (Aidoku Release)"
     key: "xcode-build"
     agents:
-      queue: "macos"
+      queue: "aidoku"
     cache:
       - ".bk-cache/DerivedData-release"
       - ".bk-cache/SourcePackages"
     command: |
       set -euo pipefail
       xcodebuild -version
+      swift --version
+      # Relocate cached SwiftPM workspace-state.json paths across per-VM checkout dirs
+      if [ -f .bk-cache/SourcePackages/workspace-state.json ]; then
+        python3 - <<'PY'
+      import os, re
+      p = ".bk-cache/SourcePackages/workspace-state.json"
+      cwd = os.getcwd()
+      with open(p, "r") as f:
+          s = f.read()
+      m = re.search(r'"([^"]+)/\.bk-cache/SourcePackages', s)
+      if m and m.group(1) != cwd:
+          old = m.group(1)
+          with open(p, "w") as f:
+              f.write(s.replace(old, cwd))
+          print("Relocated workspace-state.json:", old, "->", cwd)
+      PY
+      fi
       xcodebuild \
         -project Aidoku.xcodeproj \
         -scheme Aidoku \
@@ -38,13 +57,30 @@ steps:
   - label: ":test_tube: Xcode iOS Unit Tests (AidokuTests)"
     key: "xcode-tests"
     agents:
-      queue: "macos"
+      queue: "aidoku"
     cache:
       - ".bk-cache/DerivedData-test"
       - ".bk-cache/SourcePackages"
     command: |
       set -euo pipefail
       xcodebuild -version
+      swift --version
+      # Relocate cached SwiftPM workspace-state.json paths across per-VM checkout dirs
+      if [ -f .bk-cache/SourcePackages/workspace-state.json ]; then
+        python3 - <<'PY'
+      import os, re
+      p = ".bk-cache/SourcePackages/workspace-state.json"
+      cwd = os.getcwd()
+      with open(p, "r") as f:
+          s = f.read()
+      m = re.search(r'"([^"]+)/\.bk-cache/SourcePackages', s)
+      if m and m.group(1) != cwd:
+          old = m.group(1)
+          with open(p, "w") as f:
+              f.write(s.replace(old, cwd))
+          print("Relocated workspace-state.json:", old, "->", cwd)
+      PY
+      fi
       SIM_UDID=$(python3 - <<'PY'
       import json, subprocess, sys
       data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
