@@ -1,0 +1,75 @@
+steps:
+  - label: ":swift: SwiftLint"
+    key: "swiftlint"
+    agents:
+      queue: "macos"
+    command: |
+      set -euo pipefail
+      export PATH="$$PATH:/opt/homebrew/bin"
+      if ! command -v swiftlint >/dev/null 2>&1; then
+        HOMEBREW_NO_AUTO_UPDATE=1 brew install swiftlint
+      fi
+      swiftlint version
+      swiftlint lint
+
+  - label: ":iphone: Xcode iOS Build (Aidoku Release)"
+    key: "xcode-build"
+    agents:
+      queue: "macos"
+    cache:
+      - ".bk-cache/DerivedData-release"
+      - ".bk-cache/SourcePackages"
+    command: |
+      set -euo pipefail
+      xcodebuild -version
+      xcodebuild \
+        -project Aidoku.xcodeproj \
+        -scheme Aidoku \
+        -configuration Release \
+        -destination "generic/platform=iOS" \
+        -skipPackagePluginValidation \
+        -derivedDataPath "$(pwd)/.bk-cache/DerivedData-release" \
+        -clonedSourcePackagesDirPath "$(pwd)/.bk-cache/SourcePackages" \
+        CODE_SIGNING_ALLOWED=NO \
+        CODE_SIGNING_REQUIRED=NO \
+        CODE_SIGN_IDENTITY="" \
+        build
+
+  - label: ":test_tube: Xcode iOS Unit Tests (AidokuTests)"
+    key: "xcode-tests"
+    agents:
+      queue: "macos"
+    cache:
+      - ".bk-cache/DerivedData-test"
+      - ".bk-cache/SourcePackages"
+    command: |
+      set -euo pipefail
+      xcodebuild -version
+      SIM_UDID=$(python3 - <<'PY'
+      import json, subprocess, sys
+      data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+      cands = []
+      for rt, devs in data.get("devices", {}).items():
+          if "iOS" not in rt:
+              continue
+          for d in devs:
+              if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                  cands.append((rt, d["name"], d["udid"]))
+      if not cands:
+          sys.exit("No available iPhone simulator found")
+      cands.sort(reverse=True)
+      print(cands[0][2])
+      PY
+      )
+      echo "Selected iOS Simulator UDID: $$SIM_UDID"
+      xcodebuild \
+        -project Aidoku.xcodeproj \
+        -scheme Aidoku \
+        -configuration Debug \
+        -destination "platform=iOS Simulator,id=$$SIM_UDID" \
+        -skipPackagePluginValidation \
+        -derivedDataPath "$(pwd)/.bk-cache/DerivedData-test" \
+        -clonedSourcePackagesDirPath "$(pwd)/.bk-cache/SourcePackages" \
+        CODE_SIGNING_ALLOWED=NO \
+        CODE_SIGNING_REQUIRED=NO \
+        test
