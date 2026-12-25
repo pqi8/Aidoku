@@ -305,7 +305,8 @@ final class LlamaCPPModelManager: NSObject, ObservableObject {
         delegateProxy.register(
             taskId: task.taskIdentifier,
             model: model,
-            destinationURL: modelFileURL(for: model)
+            destinationURL: modelFileURL(for: model),
+            minimumValidBytes: minimumValidBytes
         )
         activeDownloads[model] = ActiveDownload(
             task: task,
@@ -400,6 +401,7 @@ private final class DownloadDelegateProxy: NSObject, URLSessionDownloadDelegate,
     private struct TrackedTask {
         let model: LocalLLMModel
         let destinationURL: URL
+        let minimumValidBytes: Int64
         var lastReportedBytes: Int64 = 0
         var lastReportedProgress: Double = 0
         var didMoveFile = false
@@ -411,9 +413,18 @@ private final class DownloadDelegateProxy: NSObject, URLSessionDownloadDelegate,
     private let lock = NSLock()
     private var tasks: [Int: TrackedTask] = [:]
 
-    func register(taskId: Int, model: LocalLLMModel, destinationURL: URL) {
+    func register(
+        taskId: Int,
+        model: LocalLLMModel,
+        destinationURL: URL,
+        minimumValidBytes: Int64
+    ) {
         lock.lock()
-        tasks[taskId] = TrackedTask(model: model, destinationURL: destinationURL)
+        tasks[taskId] = TrackedTask(
+            model: model,
+            destinationURL: destinationURL,
+            minimumValidBytes: minimumValidBytes
+        )
         lock.unlock()
     }
 
@@ -486,7 +497,7 @@ private final class DownloadDelegateProxy: NSObject, URLSessionDownloadDelegate,
 
             let tempAttributes = try FileManager.default.attributesOfItem(atPath: location.path)
             let tempSize = (tempAttributes[.size] as? NSNumber)?.int64Value ?? 0
-            guard tempSize >= 10_000_000 else {
+            guard tempSize >= tracked.minimumValidBytes else {
                 throw ComicTranslationError.translationFailed(
                     "Downloaded file for \(tracked.model.displayName) was incomplete."
                 )
@@ -1090,6 +1101,74 @@ extension LlamaCPPRuntime {
                 nil
         }
     }
+
+    /// Scans only the newly appended UTF-8 tail window for the earliest stop-sequence byte match,
+    /// avoiding O(N^2) full-buffer String decoding and Unicode searches on every generated token.
+    static func earliestStopMatchIndex(
+        in bytes: [UInt8],
+        previousByteCount: Int,
+        stopSequences: [[UInt8]],
+        maxStopLength: Int
+    ) -> Int? {
+        guard !bytes.isEmpty, !stopSequences.isEmpty, maxStopLength > 0 else { return nil }
+        let clampedPrevious = min(max(0, previousByteCount), bytes.count)
+        let searchStart = max(0, clampedPrevious - maxStopLength + 1)
+        var earliestMatch: Int?
+
+        for stop in stopSequences where !stop.isEmpty {
+            let stopLen = stop.count
+            guard bytes.count >= stopLen else { continue }
+            let maxStart = bytes.count - stopLen
+            guard searchStart <= maxStart else { continue }
+            let firstByte = stop[0]
+
+            for idx in searchStart...maxStart {
+                if let earliestMatch, idx >= earliestMatch {
+                    break
+                }
+                if bytes[idx] != firstByte {
+                    continue
+                }
+                var matched = true
+                if stopLen > 1 {
+                    for offset in 1..<stopLen where bytes[idx + offset] != stop[offset] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    earliestMatch = idx
+                    break
+                }
+            }
+        }
+
+        return earliestMatch
+    }
+
+    static func decodeUTF8(_ bytes: [UInt8]) -> String {
+        guard !bytes.isEmpty else { return "" }
+        if let exact = String(bytes: bytes, encoding: .utf8) {
+            return exact
+        }
+        // Only trim trailing incomplete multi-byte UTF-8 sequences (bytes >= 0x80),
+        // never stripping valid trailing ASCII bytes around an interior malformed byte.
+        var trailingHighBytes = 0
+        while trailingHighBytes < min(3, bytes.count),
+              bytes[bytes.count - 1 - trailingHighBytes] >= 0x80
+        {
+            trailingHighBytes += 1
+        }
+        if trailingHighBytes > 0 {
+            for trimCount in 1...trailingHighBytes {
+                if let partial = String(bytes: bytes.dropLast(trimCount), encoding: .utf8) {
+                    return partial
+                }
+            }
+        }
+        // swiftlint:disable:next optional_data_string_conversion
+        return String(decoding: bytes, as: UTF8.self)
+    }
 }
 
 #if canImport(llama)
@@ -1161,7 +1240,7 @@ private extension LlamaCPPRuntime {
     func ensureLoaded(model: LocalLLMModel, forceCPU: Bool = false) throws -> LoadedSession {
         if let loadedSession,
            loadedSession.model == model,
-           (!forceCPU || !loadedSession.usedGPU)
+           !forceCPU || !loadedSession.usedGPU
         {
             return loadedSession
         }
@@ -1330,6 +1409,10 @@ private extension LlamaCPPRuntime {
         var currentPos = configuration.startPosition
         var generatedBytes: [UInt8] = []
         var pieceBuffer = [CChar](repeating: 0, count: 64)
+        let stopByteSequences = configuration.stopSequences
+            .filter { !$0.isEmpty }
+            .map { Array($0.utf8) }
+        let maxStopByteLength = stopByteSequences.map(\.count).max() ?? 0
 
         for step in 0..<configuration.maxTokens {
             try Task.checkCancellation()
@@ -1362,17 +1445,23 @@ private extension LlamaCPPRuntime {
                     true
                 )
             }
+            let previousByteCount = generatedBytes.count
             if pieceLength > 0 {
                 for idx in 0..<Int(pieceLength) {
                     generatedBytes.append(UInt8(bitPattern: pieceBuffer[idx]))
                 }
             }
 
-            if !configuration.stopSequences.isEmpty {
-                let currentText = Self.decodeUTF8(generatedBytes)
-                if let earliestStop = configuration.stopSequences.compactMap({ currentText.range(of: $0)?.lowerBound }).min() {
-                    return String(currentText[..<earliestStop])
-                }
+            if !stopByteSequences.isEmpty,
+               generatedBytes.count > previousByteCount,
+               let earliestStop = Self.earliestStopMatchIndex(
+                   in: generatedBytes,
+                   previousByteCount: previousByteCount,
+                   stopSequences: stopByteSequences,
+                   maxStopLength: maxStopByteLength
+               )
+            {
+                return Self.decodeUTF8(Array(generatedBytes[..<earliestStop]))
             }
 
             if step + 1 < configuration.maxTokens {
@@ -1412,19 +1501,6 @@ private extension LlamaCPPRuntime {
         }
 
         return Self.decodeUTF8(generatedBytes)
-    }
-
-    static func decodeUTF8(_ bytes: [UInt8]) -> String {
-        guard !bytes.isEmpty else { return "" }
-        if let exact = String(bytes: bytes, encoding: .utf8) {
-            return exact
-        }
-        for trimCount in 1...min(3, bytes.count) {
-            if let partial = String(bytes: bytes.dropLast(trimCount), encoding: .utf8) {
-                return partial
-            }
-        }
-        return String(bytes: bytes.filter { $0 < 0x80 }, encoding: .utf8) ?? ""
     }
 
     static func formatPrompt(

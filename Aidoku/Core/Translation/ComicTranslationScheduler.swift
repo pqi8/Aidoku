@@ -54,9 +54,11 @@ enum ComicTranslationScheduler {
 
         let lease = await ComicTranslationInFlightStore.shared.acquireOrStart(
             cacheKey: cacheKey,
-            forceRefresh: forceRefresh
-        ) {
-            try await ComicTranslationQueue.shared.withPermit(priority: priority) {
+            priority: priority,
+            forceRefresh: forceRefresh,
+            queue: ComicTranslationQueue.shared
+        ) { ticketID in
+            try await ComicTranslationQueue.shared.withPermit(priority: priority, ticketID: ticketID) {
                 try Task.checkCancellation()
                 return try await service.translatePage(
                     image: image,
@@ -170,46 +172,74 @@ enum ComicTranslationScheduler {
 }
 
 @available(iOS 18.0, *)
-private actor ComicTranslationInFlightStore {
+actor ComicTranslationInFlightStore {
     static let shared = ComicTranslationInFlightStore()
 
     struct Lease: Sendable {
         let token: UUID
         let waiterId: UUID
         let task: Task<PageTranslationResult, Error>
+        let didCoalesce: Bool
     }
 
     private struct Entry {
         let token: UUID
+        let queueTicketID: UUID
+        var priority: ComicTranslationScheduler.Priority
         let task: Task<PageTranslationResult, Error>
         var activeWaiters: Set<UUID>
     }
 
     private var entries: [String: Entry] = [:]
 
+    init() {}
+
     func acquireOrStart(
         cacheKey: String,
+        priority: ComicTranslationScheduler.Priority = .preload,
         forceRefresh: Bool,
-        operation: @escaping @Sendable () async throws -> PageTranslationResult
-    ) -> Lease {
+        queue: ComicTranslationQueue = .shared,
+        operation: @escaping @Sendable (UUID) async throws -> PageTranslationResult
+    ) async -> Lease {
         let waiterId = UUID()
         if !forceRefresh, var existing = entries[cacheKey] {
             existing.activeWaiters.insert(waiterId)
+            let shouldPromote = priority > existing.priority
+            if shouldPromote {
+                existing.priority = priority
+            }
             entries[cacheKey] = existing
-            return Lease(token: existing.token, waiterId: waiterId, task: existing.task)
+            if shouldPromote {
+                await queue.promote(ticketID: existing.queueTicketID, to: priority)
+            }
+            return Lease(token: existing.token, waiterId: waiterId, task: existing.task, didCoalesce: true)
         }
 
+        let displaced = forceRefresh ? entries.removeValue(forKey: cacheKey) : nil
+        displaced?.task.cancel()
+
         let token = UUID()
+        let queueTicketID = UUID()
         let task = Task<PageTranslationResult, Error> {
             defer {
                 Task {
                     await self.finish(cacheKey: cacheKey, token: token)
+                    await queue.clearTicket(queueTicketID)
                 }
             }
-            return try await operation()
+            return try await operation(queueTicketID)
         }
-        entries[cacheKey] = Entry(token: token, task: task, activeWaiters: [waiterId])
-        return Lease(token: token, waiterId: waiterId, task: task)
+        entries[cacheKey] = Entry(
+            token: token,
+            queueTicketID: queueTicketID,
+            priority: priority,
+            task: task,
+            activeWaiters: [waiterId]
+        )
+        if let displaced {
+            await queue.clearTicket(displaced.queueTicketID)
+        }
+        return Lease(token: token, waiterId: waiterId, task: task, didCoalesce: false)
     }
 
     func releaseWaiter(
@@ -269,25 +299,31 @@ private final class InFlightWaiterBridge: @unchecked Sendable {
 }
 
 @available(iOS 18.0, *)
-private actor ComicTranslationQueue {
+actor ComicTranslationQueue {
     static let shared = ComicTranslationQueue()
 
     private struct Waiter {
         let id: UUID
-        let priority: ComicTranslationScheduler.Priority
+        let ticketID: UUID?
+        var priority: ComicTranslationScheduler.Priority
         let sequence: UInt64
         let continuation: CheckedContinuation<Void, Error>
     }
 
     private var isRunning = false
+    private var activeTicketID: UUID?
     private var nextSequence: UInt64 = 0
     private var waiters: [Waiter] = []
+    private var promotedPriorities: [UUID: ComicTranslationScheduler.Priority] = [:]
+
+    init() {}
 
     func withPermit<T: Sendable>(
         priority: ComicTranslationScheduler.Priority,
+        ticketID: UUID? = nil,
         operation: @Sendable () async throws -> T
     ) async throws -> T {
-        try await acquire(priority: priority)
+        try await acquire(priority: priority, ticketID: ticketID)
         do {
             let result = try await operation()
             release()
@@ -298,10 +334,44 @@ private actor ComicTranslationQueue {
         }
     }
 
-    private func acquire(priority: ComicTranslationScheduler.Priority) async throws {
+    func promote(ticketID: UUID, to priority: ComicTranslationScheduler.Priority) {
+        if activeTicketID == ticketID {
+            return
+        }
+        if let index = waiters.firstIndex(where: { $0.ticketID == ticketID }) {
+            if priority > waiters[index].priority {
+                waiters[index].priority = priority
+            }
+            return
+        }
+        if let existing = promotedPriorities[ticketID] {
+            if priority > existing {
+                promotedPriorities[ticketID] = priority
+            }
+        } else {
+            promotedPriorities[ticketID] = priority
+        }
+    }
+
+    func clearTicket(_ ticketID: UUID) {
+        promotedPriorities.removeValue(forKey: ticketID)
+    }
+
+    private func acquire(
+        priority: ComicTranslationScheduler.Priority,
+        ticketID: UUID?
+    ) async throws {
         try Task.checkCancellation()
+        let effectivePriority: ComicTranslationScheduler.Priority
+        if let ticketID, let promoted = promotedPriorities.removeValue(forKey: ticketID) {
+            effectivePriority = max(priority, promoted)
+        } else {
+            effectivePriority = priority
+        }
+
         if !isRunning {
             isRunning = true
+            activeTicketID = ticketID
             return
         }
 
@@ -314,6 +384,7 @@ private actor ComicTranslationQueue {
                 }
                 if !isRunning {
                     isRunning = true
+                    activeTicketID = ticketID
                     continuation.resume()
                     return
                 }
@@ -322,7 +393,8 @@ private actor ComicTranslationQueue {
                 waiters.append(
                     Waiter(
                         id: waiterID,
-                        priority: priority,
+                        ticketID: ticketID,
+                        priority: effectivePriority,
                         sequence: sequence,
                         continuation: continuation
                     )
@@ -338,6 +410,7 @@ private actor ComicTranslationQueue {
     private func release() {
         guard !waiters.isEmpty else {
             isRunning = false
+            activeTicketID = nil
             return
         }
         var bestIndex = 0
@@ -350,6 +423,7 @@ private actor ComicTranslationQueue {
             }
         }
         let next = waiters.remove(at: bestIndex)
+        activeTicketID = next.ticketID
         next.continuation.resume()
     }
 

@@ -248,6 +248,7 @@ actor TranslationTelemetryLogger {
     private static let retryBackoffSeconds: TimeInterval = 60
 
     private let spoolFileURL: URL
+    private let maxSpoolEventsLimit: Int
     private let transport: Transport
     private let networkProvider: @Sendable () -> TranslationSyncNetworkState
     private let tailscaleURLProvider: @Sendable () -> String
@@ -299,7 +300,8 @@ actor TranslationTelemetryLogger {
         tailscaleURLProvider: (@Sendable () -> String)? = nil,
         homeLANURLProvider: (@Sendable () -> String)? = nil,
         enabledProvider: (@Sendable () -> Bool)? = nil,
-        enableSystemMonitors: Bool = true
+        enableSystemMonitors: Bool = true,
+        maxSpoolEvents: Int = TranslationTelemetryLogger.maxSpoolEvents
     ) {
         let dir: URL
         if let spoolDirectoryURL {
@@ -309,6 +311,7 @@ actor TranslationTelemetryLogger {
             dir = cachesURL.appendingPathComponent("TranslationTelemetry", isDirectory: true)
         }
         self.spoolFileURL = dir.appendingPathComponent("pending.jsonl")
+        self.maxSpoolEventsLimit = max(1, maxSpoolEvents)
 
         self.transport = transport ?? { request in
             let (data, response) = try await Self.defaultSession.data(for: request)
@@ -593,9 +596,10 @@ actor TranslationTelemetryLogger {
             let batch = Array(pendingEvents.prefix(batchCount))
             do {
                 try await uploadBatch(batch, to: activeBaseURL)
-                pendingEvents.removeFirst(batchCount)
+                let uploadedIDs = Set(batch.map(\.eventId))
+                pendingEvents.removeAll { uploadedIDs.contains($0.eventId) }
                 persistSpool()
-                uploadedTotal += batchCount
+                uploadedTotal += batch.count
             } catch {
                 backoffUntil = Date().addingTimeInterval(Self.retryBackoffSeconds)
                 lastError = error.localizedDescription
@@ -704,11 +708,17 @@ private extension TranslationTelemetryLogger {
     func enqueue(_ event: TranslationTelemetryEvent) {
         loadSpoolIfNeeded()
         pendingEvents.append(event)
-        if pendingEvents.count > Self.maxSpoolEvents {
-            let overflow = pendingEvents.count - Self.maxSpoolEvents
+        var didTrim = false
+        if pendingEvents.count > maxSpoolEventsLimit {
+            let overflow = pendingEvents.count - maxSpoolEventsLimit
             pendingEvents.removeFirst(overflow)
+            didTrim = true
         }
-        appendToSpoolFile(event)
+        if didTrim {
+            persistSpool()
+        } else {
+            appendToSpoolFile(event)
+        }
         scheduleDebouncedFlush()
     }
 
@@ -813,8 +823,8 @@ private extension TranslationTelemetryLogger {
             }
             loaded.append(event)
         }
-        if loaded.count > Self.maxSpoolEvents {
-            loaded = Array(loaded.suffix(Self.maxSpoolEvents))
+        if loaded.count > maxSpoolEventsLimit {
+            loaded = Array(loaded.suffix(maxSpoolEventsLimit))
         }
         pendingEvents = loaded
     }

@@ -27,6 +27,7 @@ final class ChapterTranslationRunner {
 
     private let prefetcher = ImagePrefetcher(pipeline: .shared, destination: .diskCache)
     private var runTask: Task<Void, Never>?
+    private var lookaheadPrefetchTask: Task<Void, Never>?
     private var activeRunKey: String?
     private var isCompletedForActiveRun = false
     private var anchorIndex = 0
@@ -74,6 +75,8 @@ final class ChapterTranslationRunner {
     func stop() {
         runTask?.cancel()
         runTask = nil
+        lookaheadPrefetchTask?.cancel()
+        lookaheadPrefetchTask = nil
         prefetcher.stopPrefetching()
         activeRunKey = nil
         isCompletedForActiveRun = false
@@ -153,7 +156,7 @@ final class ChapterTranslationRunner {
                 mode: mode,
                 sourceLanguage: overrideCode
             )
-            if await ComicTranslationCache.shared.result(forKey: cacheKey) != nil {
+            if await ComicTranslationCache.shared.hasResult(forKey: cacheKey) {
                 completedIndices.insert(index)
             }
         }
@@ -188,8 +191,9 @@ final class ChapterTranslationRunner {
                 completed: pendingCompleted
             ) {
                 let lookaheadPage = imagePages[lookaheadIndex]
-                Task { [weak self] in
-                    await self?.prefetchImage(for: lookaheadPage, source: source)
+                lookaheadPrefetchTask?.cancel()
+                lookaheadPrefetchTask = Task { @MainActor [weak self] in
+                    await self?.prefetchImage(for: lookaheadPage, source: source, runKey: runKey)
                 }
             }
 
@@ -337,8 +341,10 @@ final class ChapterTranslationRunner {
         onProgressChange?(updated)
     }
 
-    private func prefetchImage(for page: Page, source: AidokuRunner.Source?) async {
+    private func prefetchImage(for page: Page, source: AidokuRunner.Source?, runKey: String) async {
         guard
+            !Task.isCancelled,
+            activeRunKey == runKey,
             page.image == nil,
             page.zipURL == nil,
             let imageURL = page.imageURL,
@@ -346,7 +352,7 @@ final class ChapterTranslationRunner {
             !url.isFileURL
         else { return }
         let request = await ReaderPageView.imageRequest(url: url, context: page.context, source: source)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, activeRunKey == runKey else { return }
         prefetcher.startPrefetching(with: [request])
     }
 

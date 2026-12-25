@@ -5,6 +5,7 @@
 //  Created by Aidoku Contributors on 12/15/26.
 //
 
+import CryptoKit
 import Foundation
 
 /// Lightweight, persistent per-series glossary (Series Bible) that deterministically tracks recurring
@@ -59,8 +60,19 @@ actor ComicSeriesGlossary {
     private static let properNounRegex = try? NSRegularExpression(
         pattern: #"(?<![.!?…]\s)(?<!^)\b([A-Z][a-z]{2,}(?:[- ][A-Z][a-z]{2,})?)\b"#
     )
+    private static let honorificRegex: NSRegularExpression? = {
+        let pattern = honorificTerms
+            .sorted { $0.count > $1.count }
+            .map { NSRegularExpression.escapedPattern(for: $0) }
+            .joined(separator: "|")
+        return try? NSRegularExpression(pattern: #"\b(?:\#(pattern))\b"#)
+    }()
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
     private let directoryURL: URL
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+    private var didEnsureDirectory = false
     private var memoryStore: [String: StoredGlossary] = [:]
     private var accessOrder: [String] = []
 
@@ -105,17 +117,19 @@ actor ComicSeriesGlossary {
     nonisolated static func extractCandidateCounts(from lines: [String]) -> [String: Int] {
         var counts: [String: Int] = [:]
         for line in lines {
-            for honorific in honorificTerms {
-                if line.range(of: #"\b\#(NSRegularExpression.escapedPattern(for: honorific))\b"#, options: .regularExpression) != nil {
-                    counts[honorific, default: 0] += 1
+            let nsLine = line as NSString
+            let fullRange = NSRange(location: 0, length: nsLine.length)
+            if let honorificRegex {
+                var matchedInLine: Set<String> = []
+                for match in honorificRegex.matches(in: line, range: fullRange) where match.range.location != NSNotFound {
+                    let matched = nsLine.substring(with: match.range)
+                    if matchedInLine.insert(matched).inserted {
+                        counts[matched, default: 0] += 1
+                    }
                 }
             }
             guard let properNounRegex else { continue }
-            let nsLine = line as NSString
-            let matches = properNounRegex.matches(
-                in: line,
-                range: NSRange(location: 0, length: nsLine.length)
-            )
+            let matches = properNounRegex.matches(in: line, range: fullRange)
             for match in matches {
                 let range = match.range(at: 1)
                 guard range.location != NSNotFound else { continue }
@@ -166,7 +180,7 @@ actor ComicSeriesGlossary {
         }
         let url = fileURL(forKey: key)
         if let data = try? Data(contentsOf: url),
-           let decoded = try? JSONDecoder().decode(StoredGlossary.self, from: data)
+           let decoded = try? decoder.decode(StoredGlossary.self, from: data)
         {
             insertMemory(decoded, forKey: key)
             return decoded
@@ -179,8 +193,11 @@ actor ComicSeriesGlossary {
     private func saveEntry(_ entry: StoredGlossary, forKey key: String) {
         insertMemory(entry, forKey: key)
         do {
-            try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(entry)
+            if !didEnsureDirectory || !FileManager.default.fileExists(atPath: directoryURL.path) {
+                try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+                didEnsureDirectory = true
+            }
+            let data = try encoder.encode(entry)
             try data.write(to: fileURL(forKey: key), options: .atomic)
         } catch {
             // Non-fatal: in-memory glossary remains available for the active session.
@@ -201,11 +218,24 @@ actor ComicSeriesGlossary {
         accessOrder.append(key)
     }
 
-    private func fileURL(forKey key: String) -> URL {
+    nonisolated static func storageFilename(forKey key: String) -> String {
         let safe = key.unicodeScalars.map { scalar -> String in
             CharacterSet.alphanumerics.contains(scalar) ? String(scalar) : "_"
         }.joined()
-        let truncated = String(safe.prefix(80))
-        return directoryURL.appendingPathComponent("\(truncated).json", isDirectory: false)
+        let prefix = String(safe.prefix(48))
+        let digest = SHA256.hash(data: Data(key.utf8))
+        var hashBytes: [UInt8] = []
+        hashBytes.reserveCapacity(16)
+        for byte in digest.prefix(8) {
+            hashBytes.append(hexDigits[Int(byte >> 4)])
+            hashBytes.append(hexDigits[Int(byte & 0x0F)])
+        }
+        let hashSuffix = String(bytes: hashBytes, encoding: .utf8) ?? ""
+        let stem = prefix.isEmpty ? "series" : prefix
+        return "\(stem)-\(hashSuffix).json"
+    }
+
+    private func fileURL(forKey key: String) -> URL {
+        directoryURL.appendingPathComponent(Self.storageFilename(forKey: key), isDirectory: false)
     }
 }

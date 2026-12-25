@@ -24,6 +24,7 @@ actor ComicTranslationService {
     private static let maxChapterHistoryEntries = 12
     private static let maxChapterHistoryLines = 5
     private static let maxChapterHistoryPairs = 20
+    private static let maxSeriesMetadataEntries = 24
     private static let maxPreExtractedOCREntries = 6
     private static let maxPolishWindowBubbles = 14
     private static let maxPolishWindowChars = 2400
@@ -42,6 +43,7 @@ actor ComicTranslationService {
     private var chapterPairHistory: [String: [BilingualContextPair]] = [:]
     private var chapterHistoryOrder: [String] = []
     private var chapterSeriesMetadata: [String: ChapterSeriesMetadata] = [:]
+    private var chapterSeriesMetadataOrder: [String] = []
     private var preExtractedOCR: [String: KoreanComicOCR.ExtractedPage] = [:]
     private var preExtractedOCROrder: [String] = []
 
@@ -77,6 +79,12 @@ actor ComicTranslationService {
             mangaTitle: mangaTitle,
             mangaGenres: mangaGenres
         )
+        chapterSeriesMetadataOrder.removeAll { $0 == trimmed }
+        chapterSeriesMetadataOrder.append(trimmed)
+        while chapterSeriesMetadataOrder.count > Self.maxSeriesMetadataEntries, !chapterSeriesMetadataOrder.isEmpty {
+            let evicted = chapterSeriesMetadataOrder.removeFirst()
+            chapterSeriesMetadata.removeValue(forKey: evicted)
+        }
     }
 
     /// Pre-extracts OCR bubbles for the upcoming page so the current page gets cross-page lookahead
@@ -88,15 +96,19 @@ actor ComicTranslationService {
         chapterLanguage: String?,
         readingRightToLeft: Bool
     ) async -> [String] {
+        guard !Task.isCancelled else { return [] }
         let chapterKey = chapterIdentifier ?? Self.deriveChapterKey(from: pageIdentifier)
         let extracted: KoreanComicOCR.ExtractedPage
         if let cached = preExtractedOCR[pageIdentifier] {
+            preExtractedOCROrder.removeAll { $0 == pageIdentifier }
+            preExtractedOCROrder.append(pageIdentifier)
             extracted = cached
         } else {
             let hint = await languageLock.effectiveLanguageHint(
                 for: chapterKey,
                 explicitChapterLanguage: chapterLanguage
             )
+            guard !Task.isCancelled else { return [] }
             guard let fresh = try? await KoreanComicOCR.extractPage(
                 from: image,
                 chapterLanguageHint: hint,
@@ -104,6 +116,7 @@ actor ComicTranslationService {
             ) else {
                 return []
             }
+            guard !Task.isCancelled else { return [] }
             storePreExtractedOCR(fresh, forKey: pageIdentifier)
             extracted = fresh
         }
@@ -147,6 +160,11 @@ actor ComicTranslationService {
         chapterHistory.removeValue(forKey: trimmed)
         chapterPairHistory.removeValue(forKey: trimmed)
         chapterHistoryOrder.removeAll { $0 == trimmed }
+        let stalePreExtractedKeys = preExtractedOCR.keys.filter { Self.deriveChapterKey(from: $0) == trimmed }
+        for staleKey in stalePreExtractedKeys {
+            preExtractedOCR.removeValue(forKey: staleKey)
+            preExtractedOCROrder.removeAll { $0 == staleKey }
+        }
     }
 
     func translatePage(
@@ -463,6 +481,7 @@ actor ComicTranslationService {
         mode: TranslationEngineMode,
         sourceLanguage: String = "auto"
     ) async {
+        _ = consumePreExtractedOCR(forKey: pageIdentifier)
         let (primary, fallback) = resolveEngines(for: mode)
         let primaryKey = ComicTranslationCache.makeCacheKey(
             pageIdentifier: pageIdentifier,
@@ -525,8 +544,8 @@ actor ComicTranslationService {
             let pageDrafts = cached.bubbles.map(\.translatedText)
             let pageChars = zip(pageSources, pageDrafts).reduce(0) { $0 + $1.0.count + $1.1.count }
             if !loadedPages.isEmpty,
-               (flatSources.count + pageSources.count > Self.maxPolishWindowBubbles
-                   || totalChars + pageChars > Self.maxPolishWindowChars)
+               flatSources.count + pageSources.count > Self.maxPolishWindowBubbles
+                   || totalChars + pageChars > Self.maxPolishWindowChars
             {
                 break
             }
@@ -556,6 +575,7 @@ actor ComicTranslationService {
                 .filter { !windowRawPairs.contains($0) }
                 .suffix(6)
         )
+        guard !Task.isCancelled else { return 0 }
         let engine = LlamaCPPTranslationEngine(model: localModel)
 
         guard let polished = try? await engine.polishScene(
@@ -566,7 +586,7 @@ actor ComicTranslationService {
             mangaTitle: meta?.mangaTitle,
             mangaGenres: meta?.mangaGenres ?? [],
             glossaryTerms: glossary
-        ), polished.count == flatSources.count else {
+        ), !Task.isCancelled, polished.count == flatSources.count else {
             return 0
         }
 

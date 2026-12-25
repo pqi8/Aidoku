@@ -42,8 +42,12 @@ actor ComicTranslationCache {
     static let shared = ComicTranslationCache()
 
     private static let maxMemoryEntries = 240
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
     private let directoryURL: URL
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+    private var didEnsureDirectory = false
     private var memoryCache: [String: PageTranslationResult] = [:]
     private var accessOrder: [String] = []
     private let syncSnapshot = SyncMemorySnapshot()
@@ -66,12 +70,26 @@ actor ComicTranslationCache {
     ) -> String {
         let payload = "v6|\(sourceLanguage)|\(targetLanguage)|\(engineId)|\(pageIdentifier)"
         let digest = SHA256.hash(data: Data(payload.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        var hexBytes: [UInt8] = []
+        hexBytes.reserveCapacity(64)
+        for byte in digest {
+            hexBytes.append(hexDigits[Int(byte >> 4)])
+            hexBytes.append(hexDigits[Int(byte & 0x0F)])
+        }
+        return String(bytes: hexBytes, encoding: .utf8) ?? ""
     }
 
     /// Returns a cached translation result from the in-memory snapshot synchronously without awaiting the cache actor.
     nonisolated func cachedResultInMemory(forKey key: String) -> PageTranslationResult? {
         syncSnapshot.get(key)
+    }
+
+    /// Returns `true` if a cached entry exists in memory or on disk without reading or decoding disk payloads.
+    func hasResult(forKey key: String) -> Bool {
+        if memoryCache[key] != nil {
+            return true
+        }
+        return FileManager.default.fileExists(atPath: fileURL(forKey: key).path)
     }
 
     /// Returns a cached translation result from memory or disk, updating LRU order on hit.
@@ -86,7 +104,7 @@ actor ComicTranslationCache {
 
         do {
             let data = try Data(contentsOf: url)
-            let decoded = try JSONDecoder().decode(PageTranslationResult.self, from: data)
+            let decoded = try decoder.decode(PageTranslationResult.self, from: data)
             insertIntoMemoryCache(decoded, forKey: key)
             return decoded
         } catch {
@@ -102,8 +120,11 @@ actor ComicTranslationCache {
         insertIntoMemoryCache(result, forKey: key)
 
         do {
-            try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(result)
+            if !didEnsureDirectory || !FileManager.default.fileExists(atPath: directoryURL.path) {
+                try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+                didEnsureDirectory = true
+            }
+            let data = try encoder.encode(result)
             try data.write(to: fileURL(forKey: key), options: .atomic)
         } catch {
             LogManager.logger.error("Failed to persist translation cache entry \(key): \(error)")
@@ -133,6 +154,7 @@ actor ComicTranslationCache {
         memoryCache.removeAll()
         accessOrder.removeAll()
         syncSnapshot.removeAll()
+        didEnsureDirectory = false
 
         if FileManager.default.fileExists(atPath: directoryURL.path) {
             do {

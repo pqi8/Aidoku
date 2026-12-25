@@ -369,6 +369,8 @@ enum RemoteLLMClient {
 /// Manages reachability state and live model discovery for the configured remote inference server.
 @MainActor
 final class RemoteLLMServerManager: ObservableObject {
+    typealias ModelsFetcher = @Sendable (String, String, TimeInterval) async throws -> [RemoteLLMModelInfo]
+
     static let shared = RemoteLLMServerManager()
 
     @Published private(set) var availableModels: [RemoteLLMModelInfo] = []
@@ -376,7 +378,17 @@ final class RemoteLLMServerManager: ObservableObject {
     @Published private(set) var isReachable: Bool?
     @Published private(set) var lastError: String?
 
-    private init() {}
+    private let modelsFetcher: ModelsFetcher
+    private var refreshGeneration: UInt64 = 0
+    private var activeRefreshCount = 0
+
+    init(
+        modelsFetcher: @escaping ModelsFetcher = { baseURL, apiKey, timeout in
+            try await RemoteLLMClient.fetchModels(baseURL: baseURL, apiKey: apiKey, timeout: timeout)
+        }
+    ) {
+        self.modelsFetcher = modelsFetcher
+    }
 
     @discardableResult
     func refreshModels(
@@ -387,15 +399,20 @@ final class RemoteLLMServerManager: ObservableObject {
         let resolvedURL = serverURL ?? AppSettings.translation.remoteURL.get()
         let resolvedKey = apiKey ?? AppSettings.translation.remoteAPIKey.get()
 
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        activeRefreshCount += 1
         isRefreshing = true
-        defer { isRefreshing = false }
+        defer {
+            activeRefreshCount = max(0, activeRefreshCount - 1)
+            isRefreshing = activeRefreshCount > 0
+        }
 
         do {
-            let models = try await RemoteLLMClient.fetchModels(
-                baseURL: resolvedURL,
-                apiKey: resolvedKey,
-                timeout: timeout
-            )
+            let models = try await modelsFetcher(resolvedURL, resolvedKey, timeout)
+            guard generation == refreshGeneration else {
+                return availableModels
+            }
             availableModels = models
             isReachable = true
             lastError = nil
@@ -403,6 +420,9 @@ final class RemoteLLMServerManager: ObservableObject {
         } catch is CancellationError {
             return availableModels
         } catch {
+            guard generation == refreshGeneration else {
+                return availableModels
+            }
             isReachable = false
             lastError = error.localizedDescription
             availableModels = []
