@@ -696,7 +696,7 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
         let lookaheadLines = nextBubbles.prefix(2).map { sanitizeLine($0) }.filter { !$0.isEmpty }
         if !lookaheadLines.isEmpty {
             sections.append(
-                "Upcoming next bubbles (lookahead for split sentences ONLY — do NOT translate):\n"
+                "Upcoming next bubbles (context ONLY — do NOT translate or merge their meaning into the current bubbles):\n"
                     + lookaheadLines.map { "- \($0)" }.joined(separator: "\n")
             )
         }

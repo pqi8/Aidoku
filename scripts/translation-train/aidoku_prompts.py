@@ -204,7 +204,7 @@ def build_remote_prompts(
             "Translate speech bubbles into natural, idiomatic, concise English comic dialogue that fits inside speech bubbles. "
             f"{guidance} Silently repair minor OCR typos. "
             "Output ONLY the numbered English translations (1. to N.) matching the input count. "
-            f"Never output {lang_name}, notes, or explanations."
+            f"Never output {lang_name}, notes, explanations, or markdown asterisks around sound effects."
         )
         numbered = "\n".join(f"{i}. {sanitize_line(b)}" for i, b in enumerate(src_bubbles, 1))
         sections.append(
@@ -299,7 +299,10 @@ def build_v6_rich_prompts(
     if next_bubbles:
         nxt_lines = [f"- {sanitize_line(x)}" for x in next_bubbles[:2] if sanitize_line(x)]
         if nxt_lines:
-            sections.append("Upcoming next bubbles (lookahead for split sentences ONLY — do NOT translate):\n" + "\n".join(nxt_lines))
+            sections.append(
+                "Upcoming next bubbles (context ONLY — do NOT translate or merge their meaning into the current bubbles):\n"
+                + "\n".join(nxt_lines)
+            )
 
     return sys_p, "\n\n".join(sections)
 

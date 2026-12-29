@@ -141,7 +141,7 @@ struct RemoteLLMTranslationEngine: ComicTranslationEngine {
             + "Translate speech bubbles into natural, idiomatic, concise \(targetName) comic dialogue that fits inside speech bubbles. "
             + "\(languageGuidance) Silently repair minor OCR typos. "
             + "Output ONLY the numbered \(targetName) translations (1. to N.) matching the input count. "
-            + "Never output \(sourceLanguage.displayName), notes, or explanations."
+            + "Never output \(sourceLanguage.displayName), notes, explanations, or markdown asterisks around sound effects."
     }
 
     // swiftlint:disable:next function_parameter_count
