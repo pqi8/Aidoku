@@ -932,6 +932,8 @@
 "TRANSLATION_REMOTE_MODEL" = "Mac / Remote Model";
 "TRANSLATION_REMOTE_SERVER" = "Remote Server (Mac / Ollama)";
 "TRANSLATION_REMOTE_SERVER_URL" = "Server URL";
+"TRANSLATION_REMOTE_TAILSCALE_URL" = "Tailscale URL";
+"TRANSLATION_REMOTE_TAILSCALE_FOOTER" = "Works over Home Wi-Fi and Tailscale subnet routing automatically. Falls back to your downloaded local model when the Mac is unreachable.";
 "TRANSLATION_REMOTE_MODEL_NAME" = "Model Name";
 "TRANSLATION_REMOTE_API_KEY" = "API Key (Optional)";
 "TRANSLATION_REMOTE_REFRESH_MODELS" = "Test & Refresh Models";

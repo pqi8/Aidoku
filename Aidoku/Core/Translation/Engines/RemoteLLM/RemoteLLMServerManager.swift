@@ -36,6 +36,14 @@ enum RemoteLLMAPIStyle: Equatable, Sendable {
 
 /// HTTP client helpers for Ollama (`/api/chat`, `/api/tags`) and OpenAI-compatible (`/v1/...`) endpoints.
 enum RemoteLLMClient {
+    private static let fastSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 45
+        config.timeoutIntervalForResource = 90
+        return URLSession(configuration: config)
+    }()
+
     static func normalizedBaseURL(_ raw: String) -> String {
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while trimmed.hasSuffix("/") {
@@ -47,6 +55,36 @@ enum RemoteLLMClient {
             trimmed = "http://\(trimmed)"
         }
         return trimmed
+    }
+
+    /// Returns ordered candidate server base URLs, preferring a configured Tailscale URL when
+    /// Tailscale is active and falling back to the primary Home LAN URL (which also routes over
+    /// Tailscale subnet routers).
+    static func orderedEndpointURLs(
+        primaryURL: String,
+        tailscaleURL: String = "",
+        hasTailscaleInterface: Bool = TranslationTailscaleDetector.hasActiveTailscaleInterface()
+    ) -> [String] {
+        let normalizedPrimary = normalizedBaseURL(primaryURL)
+        let normalizedTailscale = normalizedBaseURL(tailscaleURL)
+
+        var candidates: [String] = []
+        if hasTailscaleInterface {
+            if !normalizedTailscale.isEmpty {
+                candidates.append(normalizedTailscale)
+            }
+            if !normalizedPrimary.isEmpty, !candidates.contains(normalizedPrimary) {
+                candidates.append(normalizedPrimary)
+            }
+        } else {
+            if !normalizedPrimary.isEmpty {
+                candidates.append(normalizedPrimary)
+            }
+            if !normalizedTailscale.isEmpty, !candidates.contains(normalizedTailscale) {
+                candidates.append(normalizedTailscale)
+            }
+        }
+        return candidates
     }
 
     static func apiStyle(for baseURL: String) -> RemoteLLMAPIStyle {
@@ -117,7 +155,8 @@ enum RemoteLLMClient {
                     "keep_alive": "15m",
                     "options": [
                         "temperature": temperature,
-                        "num_predict": maxTokens
+                        "num_predict": maxTokens,
+                        "num_ctx": 4096
                     ],
                     "messages": messages
                 ]
@@ -211,8 +250,36 @@ enum RemoteLLMClient {
 
     static func fetchModels(
         baseURL: String,
+        tailscaleURL: String = "",
         apiKey: String = "",
         timeout: TimeInterval = 4
+    ) async throws -> [RemoteLLMModelInfo] {
+        let candidates = orderedEndpointURLs(primaryURL: baseURL, tailscaleURL: tailscaleURL)
+        guard !candidates.isEmpty else {
+            throw ComicTranslationError.translationFailed("Invalid remote server URL.")
+        }
+
+        var lastError: Error?
+        for candidateBase in candidates {
+            do {
+                return try await fetchModelsSingleEndpoint(
+                    baseURL: candidateBase,
+                    apiKey: apiKey,
+                    timeout: timeout
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? ComicTranslationError.translationFailed("Remote server unreachable.")
+    }
+
+    private static func fetchModelsSingleEndpoint(
+        baseURL: String,
+        apiKey: String,
+        timeout: TimeInterval
     ) async throws -> [RemoteLLMModelInfo] {
         let normalized = normalizedBaseURL(baseURL)
         guard !normalized.isEmpty else {
@@ -262,37 +329,54 @@ enum RemoteLLMClient {
         return []
     }
 
+    // swiftlint:disable:next function_parameter_count
     static func sendChat(
         baseURL: String,
+        tailscaleURL: String = "",
         model: String,
         apiKey: String = "",
         systemPrompt: String,
         userPrompt: String,
         maxTokens: Int = 768,
-        temperature: Double = 0.1,
-        timeout: TimeInterval = 60
+        temperature: Double = 0,
+        timeout: TimeInterval = 45
     ) async throws -> String {
-        let style = apiStyle(for: baseURL)
-        let request = try buildChatRequest(
-            baseURL: baseURL,
-            model: model,
-            apiKey: apiKey,
-            systemPrompt: systemPrompt,
-            userPrompt: userPrompt,
-            maxTokens: maxTokens,
-            temperature: temperature,
-            timeout: timeout
-        )
-
-        let (data, response) = try await performDataRequest(
-            request,
-            endpointLabel: endpointLabel(for: baseURL)
-        )
-        guard (200..<300).contains(response.statusCode) else {
-            let message = parseErrorMessage(from: data) ?? "Remote server error (HTTP \(response.statusCode))."
-            throw ComicTranslationError.translationFailed(message)
+        let candidates = orderedEndpointURLs(primaryURL: baseURL, tailscaleURL: tailscaleURL)
+        guard !candidates.isEmpty else {
+            throw ComicTranslationError.translationFailed("Invalid remote server URL: \(baseURL)")
         }
-        return try extractChatContent(from: data, style: style)
+
+        var lastError: Error?
+        for candidateBase in candidates {
+            do {
+                let style = apiStyle(for: candidateBase)
+                let request = try buildChatRequest(
+                    baseURL: candidateBase,
+                    model: model,
+                    apiKey: apiKey,
+                    systemPrompt: systemPrompt,
+                    userPrompt: userPrompt,
+                    maxTokens: maxTokens,
+                    temperature: temperature,
+                    timeout: timeout
+                )
+
+                let (data, response) = try await performDataRequest(
+                    request,
+                    endpointLabel: endpointLabel(for: candidateBase)
+                )
+                guard (200..<300).contains(response.statusCode) else {
+                    let message = parseErrorMessage(from: data) ?? "Remote server error (HTTP \(response.statusCode))."
+                    throw ComicTranslationError.translationFailed(message)
+                }
+                return try extractChatContent(from: data, style: style)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? ComicTranslationError.translationFailed("Remote server unreachable.")
     }
 
     private static func performDataRequest(
@@ -300,7 +384,7 @@ enum RemoteLLMClient {
         endpointLabel: String
     ) async throws -> (Data, HTTPURLResponse) {
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await fastSession.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse else {
                 throw ComicTranslationError.translationFailed("Unexpected response from \(endpointLabel).")
             }
@@ -312,7 +396,7 @@ enum RemoteLLMClient {
                 throw CancellationError()
             }
             throw ComicTranslationError.translationFailed(
-                "Cannot reach server at \(endpointLabel). Check that your Mac is awake on Wi-Fi and Ollama is running."
+                "Cannot reach server at \(endpointLabel). Check Wi-Fi or Tailscale and confirm Ollama is running on your Mac."
             )
         } catch let error as ComicTranslationError {
             throw error
@@ -384,7 +468,12 @@ final class RemoteLLMServerManager: ObservableObject {
 
     init(
         modelsFetcher: @escaping ModelsFetcher = { baseURL, apiKey, timeout in
-            try await RemoteLLMClient.fetchModels(baseURL: baseURL, apiKey: apiKey, timeout: timeout)
+            try await RemoteLLMClient.fetchModels(
+                baseURL: baseURL,
+                tailscaleURL: AppSettings.translation.remoteTailscaleURL.get(),
+                apiKey: apiKey,
+                timeout: timeout
+            )
         }
     ) {
         self.modelsFetcher = modelsFetcher
@@ -393,11 +482,17 @@ final class RemoteLLMServerManager: ObservableObject {
     @discardableResult
     func refreshModels(
         serverURL: String? = nil,
+        tailscaleURL: String? = nil,
         apiKey: String? = nil,
         timeout: TimeInterval = 4
     ) async -> [RemoteLLMModelInfo] {
         let resolvedURL = serverURL ?? AppSettings.translation.remoteURL.get()
         let resolvedKey = apiKey ?? AppSettings.translation.remoteAPIKey.get()
+        if let tailscaleURL {
+            AppSettings.translation.remoteTailscaleURL.set(
+                tailscaleURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }
 
         refreshGeneration &+= 1
         let generation = refreshGeneration

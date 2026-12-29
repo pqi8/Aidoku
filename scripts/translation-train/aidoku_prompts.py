@@ -31,8 +31,8 @@ SRC_LANG_DISPLAY = {
 }
 
 REMOTE_LANG_GUIDANCE = {
-    "ko": "Respect Korean honorifics, speech levels, slang, idioms (e.g. 비위 맞추다, 10억), and omitted subjects.",
-    "es": "Preserve Spanish informal speech, idioms, and omitted subject pronouns naturally.",
+    "ko": "Preserve exact speaker/subject/gender direction, Korean honorifics, colloquial endings (-래도, -는데, -잖아, -네), slang, adult/explicit dialogue accurately without softening or literalizing, and connect split sentences across bubbles.",
+    "es": "Preserve Spanish informal speech, idioms, slang, and omitted subject pronouns accurately without softening.",
 }
 
 
@@ -166,46 +166,71 @@ def build_remote_prompts(
     src_bubbles: list[str],
     prev_lines: list[str],
     src_lang: str = "ko",
+    *,
+    title: str = "",
+    genres: list[str] | None = None,
+    glossary: list[str] | None = None,
+    prev_pairs: list[tuple[str, str]] | None = None,
+    next_bubbles: list[str] | None = None,
 ) -> tuple[str, str]:
     """Build (system_prompt, user_prompt) matching RemoteLLMTranslationEngine.swift."""
     lang_name = _resolve_lang_name(src_lang)
     guidance = REMOTE_LANG_GUIDANCE[src_lang]
     n = len(src_bubbles)
+
+    sections: list[str] = []
+    if title or genres:
+        meta = f"Series: {sanitize_line(title)}" if title else "Series: Unknown"
+        if genres:
+            clean_genres = [sanitize_line(g) for g in genres[:5] if sanitize_line(g)]
+            if clean_genres:
+                meta += f" | Genres: {', '.join(clean_genres)}"
+        sections.append(meta)
+    if glossary:
+        clean_g = [sanitize_line(g) for g in glossary[:10] if sanitize_line(g)]
+        if clean_g:
+            sections.append("Series Glossary (keep consistent):\n" + "\n".join(f"- {g}" for g in clean_g))
+    if prev_pairs:
+        ctx_lines = [f"- {sanitize_line(s)} => {sanitize_line(e)}" for s, e in prev_pairs[-10:] if s and e]
+        if ctx_lines:
+            sections.append("Recent dialogue for reference only (do NOT repeat):\n" + "\n".join(ctx_lines))
+    elif prev_lines:
+        ctx = "\n".join(f"- {sanitize_line(x)}" for x in prev_lines)
+        sections.append(f"Previous translated lines for reference only (do NOT repeat them):\n{ctx}")
+
     if n > 1:
         system_prompt = (
-            f"You are a professional {lang_name}-to-English comic/manga/manhwa translator. "
-            "Translate speech bubbles into natural, idiomatic, concise English comic dialogue that fits inside bubbles. "
-            f"{guidance} "
+            f"You are a senior {lang_name}-to-English comic/manga/manhwa localization translator. "
+            "Translate speech bubbles into natural, idiomatic, concise English comic dialogue that fits inside speech bubbles. "
+            f"{guidance} Silently repair minor OCR typos. "
             "Output ONLY the numbered English translations (1. to N.) matching the input count. "
             f"Never output {lang_name}, notes, or explanations."
         )
-        sections: list[str] = []
-        if prev_lines:
-            ctx = "\n".join(f"- {sanitize_line(x)}" for x in prev_lines)
-            sections.append(f"Previous translated lines for reference only (do NOT repeat them):\n{ctx}")
         numbered = "\n".join(f"{i}. {sanitize_line(b)}" for i, b in enumerate(src_bubbles, 1))
         sections.append(
             f"Translate these {n} {lang_name} comic speech bubbles "
-            f"into natural English (1. to {n}.):\n{numbered}"
+            f"into natural English (output ONLY 1. to {n}.):\n{numbered}"
         )
-        return system_prompt, "\n\n".join(sections)
+    else:
+        src_line = src_bubbles[0]
+        system_prompt = (
+            f"You are a senior {lang_name}-to-English comic localization translator. "
+            "Translate into natural, concise, uncensored English speech bubble dialogue preserving speaker direction and slang. "
+            f"Output ONLY the English translation with no numbering, {lang_name} text, or explanations."
+        )
+        sections.append(
+            f"Translate this {lang_name} comic speech bubble into natural English. "
+            f"Output ONLY the English translation with no numbering or notes:\n{sanitize_line(src_line)}"
+        )
 
-    src_line = src_bubbles[0]
-    system_prompt = (
-        f"You are a professional {lang_name}-to-English comic translator. "
-        "Translate into natural, concise English speech bubble dialogue. "
-        f"Output ONLY the English translation with no numbering, {lang_name} text, or explanations."
-    )
-    eff_prev = prev_lines if prev_lines else []
-    sanitized = sanitize_line(src_line)
-    sections = []
-    if eff_prev:
-        ctx = "\n".join(f"- {sanitize_line(x)}" for x in eff_prev)
-        sections.append(f"Previous translated lines for reference only (do NOT repeat them):\n{ctx}")
-    sections.append(
-        f"Translate this {lang_name} comic speech bubble into natural English. "
-        f"Output ONLY the English translation with no numbering or notes:\n{sanitized}"
-    )
+    if next_bubbles:
+        nxt_lines = [f"- {sanitize_line(x)}" for x in next_bubbles[:2] if sanitize_line(x)]
+        if nxt_lines:
+            sections.append(
+                "Upcoming next bubbles (context ONLY — do NOT translate or merge their meaning into the current bubbles):\n"
+                + "\n".join(nxt_lines)
+            )
+
     return system_prompt, "\n\n".join(sections)
 
 

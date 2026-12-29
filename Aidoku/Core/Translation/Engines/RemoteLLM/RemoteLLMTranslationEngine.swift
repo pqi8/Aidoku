@@ -7,10 +7,11 @@
 
 import Foundation
 
-/// Comic translation engine backed by a remote Ollama or OpenAI-compatible server (e.g. M1 Max Mac on LAN).
+/// Comic translation engine backed by a remote Ollama or OpenAI-compatible server (e.g. M1 Max Mac on LAN or Tailscale).
 @available(iOS 18.0, *)
 struct RemoteLLMTranslationEngine: ComicTranslationEngine {
     let serverURL: String
+    let tailscaleURL: String
     let modelName: String
     let apiKey: String
 
@@ -21,17 +22,20 @@ struct RemoteLLMTranslationEngine: ComicTranslationEngine {
     }
 
     private static let maxChunkSize = 12
-    private static let maxContextLines = 5
+    private static let maxContextLines = 6
+    private static let maxContextPairs = 10
     private static let singleLeadingNumberRegex = try? NSRegularExpression(
         pattern: #"^\s*(?:\[\d+\]|\d+[\.\)\:])\s+"#
     )
 
     init(
         serverURL: String = AppSettings.translation.remoteURL.get(),
+        tailscaleURL: String = AppSettings.translation.remoteTailscaleURL.get(),
         modelName: String = AppSettings.translation.remoteModel.get(),
         apiKey: String = AppSettings.translation.remoteAPIKey.get()
     ) {
         self.serverURL = serverURL
+        self.tailscaleURL = tailscaleURL
         self.modelName = modelName
         self.apiKey = apiKey
     }
@@ -69,30 +73,49 @@ struct RemoteLLMTranslationEngine: ComicTranslationEngine {
         var results: [String] = []
         results.reserveCapacity(bubbles.count)
         var rollingContext = Array(context.previousBubbles.suffix(Self.maxContextLines))
+        var rollingPairs = Array(context.previousPairs.suffix(Self.maxContextPairs))
 
         for startIndex in stride(from: 0, to: bubbles.count, by: Self.maxChunkSize) {
             try Task.checkCancellation()
             let endIndex = min(startIndex + Self.maxChunkSize, bubbles.count)
             let chunk = Array(bubbles[startIndex..<endIndex])
+            let chunkLookahead: [String]
+            if endIndex < bubbles.count {
+                let nextEnd = min(endIndex + 2, bubbles.count)
+                chunkLookahead = bubbles[endIndex..<nextEnd].filter { !$0.isArtworkBackdrop }.map(\.text)
+            } else {
+                chunkLookahead = Array(context.nextBubbles.prefix(2))
+            }
 
             let chunkTranslations = try await translateChunk(
                 chunk,
                 sourceLanguage: resolvedSource,
                 targetLanguage: targetLanguage,
                 instructions: instructions,
-                previousLines: rollingContext
+                previousLines: rollingContext,
+                previousPairs: rollingPairs,
+                lookaheadBubbles: chunkLookahead,
+                context: context
             )
             results.append(contentsOf: chunkTranslations)
 
-            let validContextLines = zip(chunk, chunkTranslations).compactMap { bubble, translated in
-                LlamaCPPTranslationEngine.isUntranslatedOutput(
+            let validPairs = zip(chunk, chunkTranslations).compactMap { bubble, translated -> BilingualContextPair? in
+                guard !LlamaCPPTranslationEngine.isUntranslatedOutput(
                     translated,
                     originalText: bubble.text,
                     sourceLanguage: resolvedSource,
                     targetLanguage: targetLanguage
-                ) ? nil : translated
+                ), ComicTranslationService.isDialogueContextCandidate(
+                    source: bubble.text,
+                    translated: translated,
+                    isArtworkBackdrop: bubble.isArtworkBackdrop
+                ) else {
+                    return nil
+                }
+                return BilingualContextPair(source: bubble.text, translated: translated)
             }
-            rollingContext = Array((rollingContext + validContextLines).suffix(Self.maxContextLines))
+            rollingContext = Array((rollingContext + validPairs.map(\.translated)).suffix(Self.maxContextLines))
+            rollingPairs = Array((rollingPairs + validPairs).suffix(Self.maxContextPairs))
         }
 
         return results
@@ -105,87 +128,170 @@ struct RemoteLLMTranslationEngine: ComicTranslationEngine {
         let targetName = targetLanguageDisplayName(for: targetLanguage)
         let languageGuidance = switch sourceLanguage {
             case .korean:
-                "Respect Korean honorifics, speech levels, slang, idioms (e.g. 비위 맞추다, 10억), and omitted subjects."
+                "Preserve exact speaker/subject/gender direction, Korean honorifics, colloquial endings (-래도, -는데, -잖아, -네), slang, adult/explicit dialogue accurately without softening or literalizing, and connect split sentences across bubbles."
             case .japanese:
-                "Resolve omitted Japanese subjects, sentence-ending particles, and sound effects into natural dialogue."
+                "Resolve omitted Japanese subjects, sentence-ending particles, slang, and sound effects into natural dialogue without softening."
             case .chineseSimplified, .chineseTraditional:
-                "Translate Chinese colloquial phrasing, idioms, and conversational particles into natural dialogue."
+                "Translate Chinese colloquial phrasing, idioms, slang, and conversational particles into natural dialogue."
             case .spanish:
-                "Preserve Spanish informal speech, idioms, and omitted subject pronouns naturally."
+                "Preserve Spanish informal speech, idioms, slang, and omitted subject pronouns accurately without softening."
         }
 
-        return "You are a professional \(sourceLanguage.displayName)-to-\(targetName) comic/manga/manhwa translator. "
-            + "Translate speech bubbles into natural, idiomatic, concise \(targetName) comic dialogue that fits inside bubbles. "
-            + "\(languageGuidance) "
+        return "You are a senior \(sourceLanguage.displayName)-to-\(targetName) comic/manga/manhwa localization translator. "
+            + "Translate speech bubbles into natural, idiomatic, concise \(targetName) comic dialogue that fits inside speech bubbles. "
+            + "\(languageGuidance) Silently repair minor OCR typos. "
             + "Output ONLY the numbered \(targetName) translations (1. to N.) matching the input count. "
             + "Never output \(sourceLanguage.displayName), notes, or explanations."
     }
 
+    // swiftlint:disable:next function_parameter_count
     static func buildBatchPrompt(
         bubbles: [OCRTextBubble],
         previousLines: [String],
         sourceLanguage: ComicSourceLanguage = .korean,
-        targetLanguage: Locale.Language = Locale.Language(identifier: "en")
+        targetLanguage: Locale.Language = Locale.Language(identifier: "en"),
+        previousPairs: [BilingualContextPair] = [],
+        lookaheadBubbles: [String] = [],
+        mangaTitle: String? = nil,
+        mangaGenres: [String] = [],
+        glossaryTerms: [String] = []
     ) -> String {
         let targetName = targetLanguageDisplayName(for: targetLanguage)
         var sections: [String] = []
 
-        if !previousLines.isEmpty {
-            let contextBody = previousLines
-                .map { "- \(sanitizeLine($0))" }
-                .joined(separator: "\n")
-            sections.append("Previous translated lines for reference only (do NOT repeat them):\n\(contextBody)")
-        }
+        appendMetadataAndContext(
+            into: &sections,
+            mangaTitle: mangaTitle,
+            mangaGenres: mangaGenres,
+            glossaryTerms: glossaryTerms,
+            previousPairs: previousPairs,
+            previousLines: previousLines
+        )
 
         let numberedLines = bubbles.enumerated().map { index, bubble in
             "\(index + 1). \(sanitizeLine(bubble.text))"
         }.joined(separator: "\n")
         sections.append(
             "Translate these \(bubbles.count) \(sourceLanguage.displayName) comic speech bubbles "
-                + "into natural \(targetName) (1. to \(bubbles.count).):\n\(numberedLines)"
+                + "into natural \(targetName) (output ONLY 1. to \(bubbles.count).):\n\(numberedLines)"
         )
+
+        let lookaheadLines = lookaheadBubbles.prefix(2).map { sanitizeLine($0) }.filter { !$0.isEmpty }
+        if !lookaheadLines.isEmpty {
+            sections.append(
+                "Upcoming next bubbles (context ONLY — do NOT translate or merge their meaning into the current bubbles):\n"
+                    + lookaheadLines.map { "- \($0)" }.joined(separator: "\n")
+            )
+        }
 
         return sections.joined(separator: "\n\n")
     }
 
+    // swiftlint:disable:next function_parameter_count
     static func buildSinglePrompt(
         bubble: OCRTextBubble,
         previousLines: [String],
         sourceLanguage: ComicSourceLanguage = .korean,
         targetLanguage: Locale.Language = Locale.Language(identifier: "en"),
-        includeContext: Bool = true
+        includeContext: Bool = true,
+        previousPairs: [BilingualContextPair] = [],
+        lookaheadBubbles: [String] = [],
+        mangaTitle: String? = nil,
+        mangaGenres: [String] = [],
+        glossaryTerms: [String] = []
     ) -> String {
         let targetName = targetLanguageDisplayName(for: targetLanguage)
-        let effectiveContext = (includeContext && !previousLines.isEmpty) ? previousLines : []
         let sanitizedText = sanitizeLine(bubble.text)
 
         var sections: [String] = []
-        if !effectiveContext.isEmpty {
-            let contextBody = effectiveContext
-                .map { "- \(sanitizeLine($0))" }
-                .joined(separator: "\n")
-            sections.append("Previous translated lines for reference only (do NOT repeat them):\n\(contextBody)")
+        if includeContext {
+            appendMetadataAndContext(
+                into: &sections,
+                mangaTitle: mangaTitle,
+                mangaGenres: mangaGenres,
+                glossaryTerms: glossaryTerms,
+                previousPairs: previousPairs,
+                previousLines: previousLines
+            )
         }
         sections.append(
             "Translate this \(sourceLanguage.displayName) comic speech bubble into natural \(targetName). "
                 + "Output ONLY the \(targetName) translation with no numbering or notes:\n\(sanitizedText)"
         )
+        if includeContext {
+            let lookaheadLines = lookaheadBubbles.prefix(2).map { sanitizeLine($0) }.filter { !$0.isEmpty }
+            if !lookaheadLines.isEmpty {
+                sections.append(
+                    "Upcoming next bubbles (context ONLY — do NOT translate or merge their meaning into the current bubbles):\n"
+                        + lookaheadLines.map { "- \($0)" }.joined(separator: "\n")
+                )
+            }
+        }
         return sections.joined(separator: "\n\n")
     }
 
+    // swiftlint:disable:next function_parameter_count
+    private static func appendMetadataAndContext(
+        into sections: inout [String],
+        mangaTitle: String?,
+        mangaGenres: [String],
+        glossaryTerms: [String],
+        previousPairs: [BilingualContextPair],
+        previousLines: [String]
+    ) {
+        let cleanTitle = sanitizeLine(mangaTitle ?? "")
+        let cleanGenres = mangaGenres.prefix(5).map { sanitizeLine($0) }.filter { !$0.isEmpty }
+        if !cleanTitle.isEmpty || !cleanGenres.isEmpty {
+            var meta = cleanTitle.isEmpty ? "Series: Unknown" : "Series: \(cleanTitle)"
+            if !cleanGenres.isEmpty {
+                meta += " | Genres: \(cleanGenres.joined(separator: ", "))"
+            }
+            sections.append(meta)
+        }
+
+        let cleanGlossary = glossaryTerms.prefix(10).map { sanitizeLine($0) }.filter { !$0.isEmpty }
+        if !cleanGlossary.isEmpty {
+            sections.append(
+                "Series Glossary (keep consistent):\n" + cleanGlossary.map { "- \($0)" }.joined(separator: "\n")
+            )
+        }
+
+        let pairLines = previousPairs.suffix(maxContextPairs).compactMap { pair -> String? in
+            let s = sanitizeLine(pair.source)
+            let e = sanitizeLine(pair.translated)
+            guard !s.isEmpty, !e.isEmpty else { return nil }
+            return "- \(s) => \(e)"
+        }
+        if !pairLines.isEmpty {
+            sections.append("Recent dialogue for reference only (do NOT repeat):\n" + pairLines.joined(separator: "\n"))
+        } else if !previousLines.isEmpty {
+            let contextBody = previousLines
+                .map { "- \(sanitizeLine($0))" }
+                .joined(separator: "\n")
+            sections.append("Previous translated lines for reference only (do NOT repeat them):\n\(contextBody)")
+        }
+    }
+
+    // swiftlint:disable:next function_parameter_count
     private func translateChunk(
         _ chunk: [OCRTextBubble],
         sourceLanguage: ComicSourceLanguage,
         targetLanguage: Locale.Language,
         instructions: String,
-        previousLines: [String]
+        previousLines: [String],
+        previousPairs: [BilingualContextPair],
+        lookaheadBubbles: [String],
+        context: PageTranslationContext
     ) async throws -> [String] {
         guard chunk.count > 1 else {
             return try await translateIndividually(
                 chunk,
                 sourceLanguage: sourceLanguage,
                 targetLanguage: targetLanguage,
-                previousLines: previousLines
+                previousLines: previousLines,
+                previousPairs: previousPairs,
+                lookaheadBubbles: lookaheadBubbles,
+                context: context
             )
         }
 
@@ -193,17 +299,23 @@ struct RemoteLLMTranslationEngine: ComicTranslationEngine {
             bubbles: chunk,
             previousLines: previousLines,
             sourceLanguage: sourceLanguage,
-            targetLanguage: targetLanguage
+            targetLanguage: targetLanguage,
+            previousPairs: previousPairs,
+            lookaheadBubbles: lookaheadBubbles,
+            mangaTitle: context.mangaTitle,
+            mangaGenres: context.mangaGenres,
+            glossaryTerms: context.glossaryTerms
         )
 
         let rawResponse = try await RemoteLLMClient.sendChat(
             baseURL: serverURL,
+            tailscaleURL: tailscaleURL,
             model: modelName,
             apiKey: apiKey,
             systemPrompt: instructions,
             userPrompt: prompt,
             maxTokens: 768,
-            temperature: 0.1
+            temperature: 0
         )
         let stripped = Self.stripCodeFences(rawResponse)
         if let parsed = LlamaCPPTranslationEngine.parseBatchResponse(stripped, expectedCount: chunk.count),
@@ -223,41 +335,70 @@ struct RemoteLLMTranslationEngine: ComicTranslationEngine {
             chunk,
             sourceLanguage: sourceLanguage,
             targetLanguage: targetLanguage,
-            previousLines: previousLines
+            previousLines: previousLines,
+            previousPairs: previousPairs,
+            lookaheadBubbles: lookaheadBubbles,
+            context: context
         )
     }
 
+    // swiftlint:disable:next function_parameter_count
     private func translateIndividually(
         _ chunk: [OCRTextBubble],
         sourceLanguage: ComicSourceLanguage,
         targetLanguage: Locale.Language,
-        previousLines: [String]
+        previousLines: [String],
+        previousPairs: [BilingualContextPair],
+        lookaheadBubbles: [String],
+        context: PageTranslationContext
     ) async throws -> [String] {
         let targetName = Self.targetLanguageDisplayName(for: targetLanguage)
         let singleInstructions =
-            "You are a professional \(sourceLanguage.displayName)-to-\(targetName) comic translator. "
-            + "Translate into natural, concise \(targetName) speech bubble dialogue. "
+            "You are a senior \(sourceLanguage.displayName)-to-\(targetName) comic localization translator. "
+            + "Translate into natural, concise, uncensored \(targetName) speech bubble dialogue preserving speaker direction and slang. "
             + "Output ONLY the \(targetName) translation with no numbering, \(sourceLanguage.displayName) text, or explanations."
 
         var translated: [String?] = []
         translated.reserveCapacity(chunk.count)
         var rollingContext = previousLines
+        var rollingPairs = previousPairs
         var succeededCount = 0
         var lastError: Error?
 
-        for bubble in chunk {
+        for (index, bubble) in chunk.enumerated() {
             try Task.checkCancellation()
+            let nextForBubble: [String]
+            if index + 1 < chunk.count {
+                nextForBubble = chunk[(index + 1)..<min(index + 3, chunk.count)]
+                    .filter { !$0.isArtworkBackdrop }
+                    .map(\.text)
+            } else {
+                nextForBubble = Array(lookaheadBubbles.prefix(2))
+            }
             do {
                 if let validTranslation = try await translateSingleBubble(
                     bubble,
                     sourceLanguage: sourceLanguage,
                     targetLanguage: targetLanguage,
                     singleInstructions: singleInstructions,
-                    rollingContext: rollingContext
+                    rollingContext: rollingContext,
+                    rollingPairs: rollingPairs,
+                    lookaheadBubbles: nextForBubble,
+                    context: context
                 ) {
                     translated.append(validTranslation)
                     succeededCount += 1
-                    rollingContext = Array((rollingContext + [validTranslation]).suffix(Self.maxContextLines))
+                    if ComicTranslationService.isDialogueContextCandidate(
+                        source: bubble.text,
+                        translated: validTranslation,
+                        isArtworkBackdrop: bubble.isArtworkBackdrop
+                    ) {
+                        rollingContext = Array((rollingContext + [validTranslation]).suffix(Self.maxContextLines))
+                        rollingPairs = Array(
+                            (rollingPairs + [BilingualContextPair(source: bubble.text, translated: validTranslation)])
+                                .suffix(Self.maxContextPairs)
+                        )
+                    }
                 } else {
                     translated.append(nil)
                     lastError = ComicTranslationError.translationFailed(
@@ -291,28 +432,38 @@ struct RemoteLLMTranslationEngine: ComicTranslationEngine {
         }
     }
 
+    // swiftlint:disable:next function_parameter_count
     private func translateSingleBubble(
         _ bubble: OCRTextBubble,
         sourceLanguage: ComicSourceLanguage,
         targetLanguage: Locale.Language,
         singleInstructions: String,
-        rollingContext: [String]
+        rollingContext: [String],
+        rollingPairs: [BilingualContextPair],
+        lookaheadBubbles: [String],
+        context: PageTranslationContext
     ) async throws -> String? {
         let primaryPrompt = Self.buildSinglePrompt(
             bubble: bubble,
             previousLines: rollingContext,
             sourceLanguage: sourceLanguage,
             targetLanguage: targetLanguage,
-            includeContext: true
+            includeContext: true,
+            previousPairs: rollingPairs,
+            lookaheadBubbles: lookaheadBubbles,
+            mangaTitle: context.mangaTitle,
+            mangaGenres: context.mangaGenres,
+            glossaryTerms: context.glossaryTerms
         )
         let primaryResponse = try await RemoteLLMClient.sendChat(
             baseURL: serverURL,
+            tailscaleURL: tailscaleURL,
             model: modelName,
             apiKey: apiKey,
             systemPrompt: singleInstructions,
             userPrompt: primaryPrompt,
             maxTokens: 256,
-            temperature: 0.1
+            temperature: 0
         )
         let cleaned = Self.cleanSingleTranslation(primaryResponse)
         if !cleaned.isEmpty,
@@ -331,12 +482,13 @@ struct RemoteLLMTranslationEngine: ComicTranslationEngine {
             + Self.sanitizeLine(bubble.text)
         let retryResponse = try await RemoteLLMClient.sendChat(
             baseURL: serverURL,
+            tailscaleURL: tailscaleURL,
             model: modelName,
             apiKey: apiKey,
             systemPrompt: "Output ONLY the \(targetName) translation.",
             userPrompt: retryPrompt,
             maxTokens: 256,
-            temperature: 0.1
+            temperature: 0
         )
         let retryCleaned = Self.cleanSingleTranslation(retryResponse)
         guard !retryCleaned.isEmpty,

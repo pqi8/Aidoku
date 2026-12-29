@@ -141,9 +141,67 @@ actor ComicTranslationService {
             )
             extracted = fresh
         }
-        return extracted.bubbles.prefix(2).map { bubble in
+        let speechBubbles = extracted.bubbles.filter { !$0.isArtworkBackdrop }
+        let lookaheadSource = speechBubbles.isEmpty ? extracted.bubbles : speechBubbles
+        return lookaheadSource.prefix(2).map { bubble in
             ComicLanguageDetector.normalizeForTranslation(bubble.text, language: bubble.sourceLanguage)
         }
+    }
+
+    private static let nonDialogueSFXTokens: Set<String> = [
+        "ah", "ahh", "ahhh", "ha", "haa", "haah", "hah", "hahaha", "hehe", "hm", "hmm",
+        "uh", "ugh", "ngh", "hngh", "mm", "mmm", "mmph", "mph", "pant", "gasp", "sigh",
+        "slurp", "squeeze", "squelch", "thump", "thud", "thwack", "smack", "splash",
+        "slide", "swoosh", "swish", "flinch", "shiver", "nod", "yawn", "glow", "step",
+        "pfft", "tsk", "hmph", "pull", "rummage", "woof", "bark", "drip", "clench", "gulp"
+    ]
+
+    /// Filters out artwork SFX, watermarks, and tiny non-dialogue interjections so rolling context
+    /// preserves actual story dialogue and speaker continuity across pages.
+    nonisolated static func isDialogueContextCandidate(
+        source: String,
+        translated: String,
+        isArtworkBackdrop: Bool
+    ) -> Bool {
+        guard !isArtworkBackdrop else { return false }
+        let trimmedSource = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTranslated = translated.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSource.isEmpty, !trimmedTranslated.isEmpty else { return false }
+        if ComicLanguageDetector.isPirateWatermark(trimmedSource) {
+            return false
+        }
+
+        let words = trimmedTranslated
+            .lowercased()
+            .split { !($0.isLetter || $0 == "'") }
+            .map(String.init)
+        guard !words.isEmpty else { return false }
+
+        let totalLetters = words.reduce(0) { $0 + $1.count }
+        if totalLetters <= 2 {
+            return false
+        }
+        if words.count <= 2 && words.allSatisfy({ nonDialogueSFXTokens.contains($0) }) {
+            return false
+        }
+        return true
+    }
+
+    private static func dialogueHistoryPayload(
+        from bubbles: [TranslatedBubble]
+    ) -> (lines: [String], pairs: [BilingualContextPair]) {
+        let filtered = bubbles.filter {
+            isDialogueContextCandidate(
+                source: $0.originalText,
+                translated: $0.translatedText,
+                isArtworkBackdrop: $0.isArtworkBackdrop
+            )
+        }
+        let lines = filtered.map(\.translatedText)
+        let pairs = filtered.map {
+            BilingualContextPair(source: $0.originalText, translated: $0.translatedText)
+        }
+        return (lines, pairs)
     }
 
     static func deriveChapterKey(from pageIdentifier: String) -> String {
@@ -211,10 +269,11 @@ actor ComicTranslationService {
         )
 
         if !forceRefresh, let cached = await cache.result(forKey: primaryKey) {
+            let history = Self.dialogueHistoryPayload(from: cached.bubbles)
             recordChapterHistory(
                 for: chapterKey,
-                lines: cached.bubbles.map(\.translatedText),
-                pairs: cached.bubbles.map { BilingualContextPair(source: $0.originalText, translated: $0.translatedText) }
+                lines: history.lines,
+                pairs: history.pairs
             )
             return cached
         }
@@ -371,13 +430,11 @@ actor ComicTranslationService {
             bubbles: translatedBubbles,
             createdAt: Date()
         )
-        let bilingualPairs = translatedBubbles.map { bubble in
-            BilingualContextPair(source: bubble.originalText, translated: bubble.translatedText)
-        }
+        let history = Self.dialogueHistoryPayload(from: translatedBubbles)
         recordChapterHistory(
             for: chapterKey,
-            lines: translatedBubbles.map(\.translatedText),
-            pairs: bilingualPairs
+            lines: history.lines,
+            pairs: history.pairs
         )
         await seriesGlossary.recordTranslatedLines(
             translatedBubbles.map(\.translatedText),
@@ -761,13 +818,18 @@ actor ComicTranslationService {
             case .localLLM:
                 return (LlamaCPPTranslationEngine(model: AppSettings.translation.localModel.get()), nil)
             case .remoteLLM:
+                let localModel = AppSettings.translation.localModel.get()
+                let localFallback: (any ComicTranslationEngine)? = LlamaCPPModelManager.isDownloaded(localModel)
+                    ? LlamaCPPTranslationEngine(model: localModel)
+                    : nil
                 return (
                     RemoteLLMTranslationEngine(
                         serverURL: AppSettings.translation.remoteURL.get(),
+                        tailscaleURL: AppSettings.translation.remoteTailscaleURL.get(),
                         modelName: AppSettings.translation.remoteModel.get(),
                         apiKey: AppSettings.translation.remoteAPIKey.get()
                     ),
-                    nil
+                    localFallback
                 )
             case .appleIntelligence:
                 #if canImport(FoundationModels)

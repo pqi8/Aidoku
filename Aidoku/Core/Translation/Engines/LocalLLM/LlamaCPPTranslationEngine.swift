@@ -101,12 +101,19 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
             )
             results.append(contentsOf: chunkTranslations)
             let validPairs = zip(chunk, chunkTranslations).compactMap { bubble, translated -> BilingualContextPair? in
-                Self.isUntranslatedOutput(
+                guard !Self.isUntranslatedOutput(
                     translated,
                     originalText: bubble.text,
                     sourceLanguage: resolvedSource,
                     targetLanguage: targetLanguage
-                ) ? nil : BilingualContextPair(source: bubble.text, translated: translated)
+                ), ComicTranslationService.isDialogueContextCandidate(
+                    source: bubble.text,
+                    translated: translated,
+                    isArtworkBackdrop: bubble.isArtworkBackdrop
+                ) else {
+                    return nil
+                }
+                return BilingualContextPair(source: bubble.text, translated: translated)
             }
             rollingContext = Array((rollingContext + validPairs.map(\.translated)).suffix(Self.maxContextLines))
             rollingPairs = Array((rollingPairs + validPairs).suffix(Self.maxRichContextPairs))
@@ -488,11 +495,17 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
                 ) {
                     translated.append(validTranslation)
                     succeededCount += 1
-                    rollingContext = Array((rollingContext + [validTranslation]).suffix(Self.maxContextLines))
-                    rollingPairs = Array(
-                        (rollingPairs + [BilingualContextPair(source: bubble.text, translated: validTranslation)])
-                            .suffix(Self.maxRichContextPairs)
-                    )
+                    if ComicTranslationService.isDialogueContextCandidate(
+                        source: bubble.text,
+                        translated: validTranslation,
+                        isArtworkBackdrop: bubble.isArtworkBackdrop
+                    ) {
+                        rollingContext = Array((rollingContext + [validTranslation]).suffix(Self.maxContextLines))
+                        rollingPairs = Array(
+                            (rollingPairs + [BilingualContextPair(source: bubble.text, translated: validTranslation)])
+                                .suffix(Self.maxRichContextPairs)
+                        )
+                    }
                 } else {
                     translated.append(nil)
                     lastError = ComicTranslationError.translationFailed(

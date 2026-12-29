@@ -745,4 +745,123 @@ import Testing
         #expect(manager.lastError == "boom")
         #expect(manager.availableModels.isEmpty)
     }
+
+    @available(iOS 18.0, *)
+    @Test("ComicTranslationService excludes artwork SFX, moans, and watermarks from dialogue rolling context")
+    func dialogueContextFilterExcludesSFXAndWatermarks() {
+        #expect(!ComicTranslationService.isDialogueContextCandidate(
+            source: "하아...",
+            translated: "Pant",
+            isArtworkBackdrop: true
+        ))
+        #expect(!ComicTranslationService.isDialogueContextCandidate(
+            source: "하아...",
+            translated: "Haah...",
+            isArtworkBackdrop: false
+        ))
+        #expect(!ComicTranslationService.isDialogueContextCandidate(
+            source: "북",
+            translated: "Thump",
+            isArtworkBackdrop: false
+        ))
+        #expect(!ComicTranslationService.isDialogueContextCandidate(
+            source: "뉴엑!",
+            translated: "New!",
+            isArtworkBackdrop: false
+        ))
+        #expect(ComicTranslationService.isDialogueContextCandidate(
+            source: "방이 이래가지고 나중에 남친 데려오겠어?",
+            translated: "How are you going to bring a boyfriend home with a room like this?",
+            isArtworkBackdrop: false
+        ))
+        #expect(ComicTranslationService.isDialogueContextCandidate(
+            source: "아닌데?",
+            translated: "No, I'm not.",
+            isArtworkBackdrop: false
+        ))
+    }
+
+    @Test("ComicLanguageDetector filters Dec 2026 live TempleScan, NewX, and Manga18 watermark leaks")
+    func decemberLiveWatermarkRegressions() {
+        #expect(ComicLanguageDetector.isPirateWatermark("Templescawespinet"))
+        #expect(ComicLanguageDetector.isPirateWatermark("Templesca"))
+        #expect(ComicLanguageDetector.isPirateWatermark(
+            "Lescribiendo este link en el navegador, usted podra leer con la mejor calidad"
+        ))
+        #expect(ComicLanguageDetector.isPirateWatermark("Read Manga Online in English Free!"))
+        #expect(ComicLanguageDetector.isPirateWatermark("Online For Free MANGA18.CLUB"))
+        #expect(ComicLanguageDetector.isPirateWatermark("Read WEBTOONS & MANHWA in English Online Free MANHWA 18.CC"))
+        #expect(ComicLanguageDetector.isPirateWatermark("뉴엑"))
+        #expect(ComicLanguageDetector.isPirateWatermark("(듀엑스툰"))
+        #expect(ComicLanguageDetector.stripInlineWatermarks("STOON 흐아아아앙~~!") == "흐아아아앙~~!")
+        #expect(
+            ComicLanguageDetector.stripInlineWatermarks("최신화 언데이트 오빠, 어젠 왜 그렇게 흥분했어요?")
+                == "오빠, 어젠 왜 그렇게 흥분했어요?"
+        )
+        #expect(ComicLanguageDetector.stripInlineWatermarks("미쳤냐 MATOON 유엑스분]") == "미쳤냐")
+    }
+
+    @Test("RemoteLLMClient orders Tailscale and Home LAN URLs cleanly for subnet and direct Tailscale access")
+    func remoteEndpointOrderingForTailscaleAndLAN() {
+        let onTailscaleWithOverride = RemoteLLMClient.orderedEndpointURLs(
+            primaryURL: "http://192.168.50.77:11434",
+            tailscaleURL: "http://100.88.1.5:11434/",
+            hasTailscaleInterface: true
+        )
+        #expect(onTailscaleWithOverride == ["http://100.88.1.5:11434", "http://192.168.50.77:11434"])
+
+        let onTailscaleSubnetOnly = RemoteLLMClient.orderedEndpointURLs(
+            primaryURL: "192.168.50.77:11434",
+            tailscaleURL: "",
+            hasTailscaleInterface: true
+        )
+        #expect(onTailscaleSubnetOnly == ["http://192.168.50.77:11434"])
+
+        let onHomeWiFi = RemoteLLMClient.orderedEndpointURLs(
+            primaryURL: "http://192.168.50.77:11434",
+            tailscaleURL: "http://100.88.1.5:11434",
+            hasTailscaleInterface: false
+        )
+        #expect(onHomeWiFi == ["http://192.168.50.77:11434", "http://100.88.1.5:11434"])
+    }
+
+    @available(iOS 18.0, *)
+    @Test("RemoteLLMTranslationEngine includes bilingual context, series glossary, and split-sentence lookahead")
+    func remoteEngineRichContextPrompt() {
+        let bubbles = [
+            OCRTextBubble(
+                id: 0,
+                text: "오늘 엄마 온단 거",
+                normalizedRect: NormalizedRect(x: 0.1, y: 0.1, width: 0.3, height: 0.1),
+                backgroundColor: .white,
+                textColor: .black,
+                isArtworkBackdrop: false
+            ),
+            OCRTextBubble(
+                id: 1,
+                text: "아닌데?",
+                normalizedRect: NormalizedRect(x: 0.1, y: 0.3, width: 0.3, height: 0.1),
+                backgroundColor: .white,
+                textColor: .black,
+                isArtworkBackdrop: false
+            )
+        ]
+        let prompt = RemoteLLMTranslationEngine.buildBatchPrompt(
+            bubbles: bubbles,
+            previousLines: ["Fallback line"],
+            sourceLanguage: .korean,
+            previousPairs: [
+                BilingualContextPair(source: "피하는 것 같은데?", translated: "You're avoiding me, aren't you?")
+            ],
+            lookaheadBubbles: ["깜박했단 말이에요!!"],
+            mangaTitle: "Wireless Onahole",
+            mangaGenres: ["Comedy", "Romance"],
+            glossaryTerms: ["Oppa", "Hyeyoon"]
+        )
+        #expect(prompt.contains("Series: Wireless Onahole | Genres: Comedy, Romance"))
+        #expect(prompt.contains("Series Glossary (keep consistent):\n- Oppa\n- Hyeyoon"))
+        #expect(prompt.contains("- 피하는 것 같은데? => You're avoiding me, aren't you?"))
+        #expect(!prompt.contains("Fallback line"))
+        #expect(prompt.contains("Upcoming next bubbles (context ONLY — do NOT translate or merge their meaning into the current bubbles):\n- 깜박했단 말이에요!!"))
+    }
 }

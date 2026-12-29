@@ -15,6 +15,7 @@ struct TranslationSettings: Sendable {
             localModel,
             localModelServerURL,
             remoteURL,
+            remoteTailscaleURL,
             remoteModel,
             remoteAPIKey,
             skipEnglishChapters,
@@ -38,7 +39,8 @@ struct TranslationSettings: Sendable {
     let localModel = SettingsKey<LocalLLMModel>("Translation.localModel", default: .gemma4_E4B_Aidoku_v6_2_Q4)
     let localModelServerURL = SettingsKey<String>("Translation.localModelServerURL", default: "http://192.168.50.77:11436")
     let remoteURL = SettingsKey<String>("Translation.remoteURL", default: "http://192.168.50.77:11434")
-    let remoteModel = SettingsKey<String>("Translation.remoteModel", default: "glm-4.7-flash:latest")
+    let remoteTailscaleURL = SettingsKey<String>("Translation.remoteTailscaleURL", default: "")
+    let remoteModel = SettingsKey<String>("Translation.remoteModel", default: "gemma4:26b")
     let remoteAPIKey = SettingsKey<String>("Translation.remoteAPIKey", default: "")
     let skipEnglishChapters = SettingsKey<Bool>("Translation.skipEnglishChapters", default: false)
     let pretranslateChapter = SettingsKey<Bool>("Translation.pretranslateChapter", default: true)
@@ -56,8 +58,9 @@ struct TranslationSettings: Sendable {
                 return "localLLM|\(localModel.get().rawValue)"
             case .remoteLLM:
                 let url = remoteURL.get().trimmingCharacters(in: .whitespacesAndNewlines)
+                let tsURL = remoteTailscaleURL.get().trimmingCharacters(in: .whitespacesAndNewlines)
                 let model = remoteModel.get().trimmingCharacters(in: .whitespacesAndNewlines)
-                return "remoteLLM|\(url)|\(model)"
+                return "remoteLLM|\(url)|\(tsURL)|\(model)"
             case .automatic, .appleIntelligence, .appleTranslation:
                 return currentEngine.rawValue
         }

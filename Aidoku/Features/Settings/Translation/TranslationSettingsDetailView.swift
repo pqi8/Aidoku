@@ -248,6 +248,7 @@ private struct RemoteLLMServerSectionView: View {
     @ObservedObject private var serverManager = RemoteLLMServerManager.shared
 
     @State private var serverURL = AppSettings.translation.remoteURL.get()
+    @State private var tailscaleURL = AppSettings.translation.remoteTailscaleURL.get()
     @State private var modelName = AppSettings.translation.remoteModel.get()
     @State private var apiKey = AppSettings.translation.remoteAPIKey.get()
     @State private var selectedEngine = AppSettings.translation.engine.get()
@@ -267,7 +268,11 @@ private struct RemoteLLMServerSectionView: View {
                     .onSubmit {
                         commitAndNotify()
                         Task {
-                            await serverManager.refreshModels(serverURL: serverURL, apiKey: apiKey)
+                            await serverManager.refreshModels(
+                                serverURL: serverURL,
+                                tailscaleURL: tailscaleURL,
+                                apiKey: apiKey
+                            )
                         }
                     }
             }
@@ -277,9 +282,34 @@ private struct RemoteLLMServerSectionView: View {
             }
 
             HStack(spacing: 12) {
+                Text(NSLocalizedString("TRANSLATION_REMOTE_TAILSCALE_URL"))
+                Spacer()
+                TextField("Optional (auto via subnet)", text: $tailscaleURL)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .multilineTextAlignment(.trailing)
+                    .foregroundStyle(.secondary)
+                    .onSubmit {
+                        commitAndNotify()
+                        Task {
+                            await serverManager.refreshModels(
+                                serverURL: serverURL,
+                                tailscaleURL: tailscaleURL,
+                                apiKey: apiKey
+                            )
+                        }
+                    }
+            }
+            .onChange(of: tailscaleURL) { newValue in
+                AppSettings.translation.remoteTailscaleURL.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines))
+                didEditFields = true
+            }
+
+            HStack(spacing: 12) {
                 Text(NSLocalizedString("TRANSLATION_REMOTE_MODEL_NAME"))
                 Spacer()
-                TextField("glm-4.7-flash:latest", text: $modelName)
+                TextField("gemma4:26b", text: $modelName)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .multilineTextAlignment(.trailing)
@@ -313,7 +343,11 @@ private struct RemoteLLMServerSectionView: View {
             Button {
                 commitAndNotify()
                 Task {
-                    await serverManager.refreshModels(serverURL: serverURL, apiKey: apiKey)
+                    await serverManager.refreshModels(
+                        serverURL: serverURL,
+                        tailscaleURL: tailscaleURL,
+                        apiKey: apiKey
+                    )
                 }
             } label: {
                 HStack {
@@ -371,9 +405,12 @@ private struct RemoteLLMServerSectionView: View {
         } header: {
             Text(NSLocalizedString("TRANSLATION_REMOTE_SERVER"))
         } footer: {
-            if let lastError = serverManager.lastError {
-                Text(lastError)
-                    .foregroundStyle(.red)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(NSLocalizedString("TRANSLATION_REMOTE_TAILSCALE_FOOTER"))
+                if let lastError = serverManager.lastError {
+                    Text(lastError)
+                        .foregroundStyle(.red)
+                }
             }
         }
         .onReceive(
@@ -382,6 +419,7 @@ private struct RemoteLLMServerSectionView: View {
         ) { _ in
             selectedEngine = AppSettings.translation.engine.get()
             serverURL = AppSettings.translation.remoteURL.get()
+            tailscaleURL = AppSettings.translation.remoteTailscaleURL.get()
             modelName = AppSettings.translation.remoteModel.get()
             apiKey = AppSettings.translation.remoteAPIKey.get()
         }
@@ -399,6 +437,7 @@ private struct RemoteLLMServerSectionView: View {
     private func commitAndNotify() {
         didEditFields = false
         AppSettings.translation.remoteURL.set(serverURL.trimmingCharacters(in: .whitespacesAndNewlines))
+        AppSettings.translation.remoteTailscaleURL.set(tailscaleURL.trimmingCharacters(in: .whitespacesAndNewlines))
         AppSettings.translation.remoteModel.set(trimmedModelName)
         AppSettings.translation.remoteAPIKey.set(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
         NotificationCenter.default.post(name: .translationSettingsChanged, object: nil)

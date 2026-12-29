@@ -294,8 +294,9 @@ final class ChapterTranslationRunner {
         }
 
         var nextBubbles: [String] = []
-        if mode == .localLLM,
-           AppSettings.translation.localModel.get().usesRichV6Prompts,
+        let wantsLookahead = mode == .remoteLLM
+            || (mode == .localLLM && AppSettings.translation.localModel.get().usesRichV6Prompts)
+        if wantsLookahead,
            let nextSequentialPage,
            let nextImage = await loadImage(
                for: nextSequentialPage,
