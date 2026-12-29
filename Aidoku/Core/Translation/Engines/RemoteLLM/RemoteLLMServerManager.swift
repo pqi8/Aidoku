@@ -329,7 +329,6 @@ enum RemoteLLMClient {
         return []
     }
 
-    // swiftlint:disable:next function_parameter_count
     static func sendChat(
         baseURL: String,
         tailscaleURL: String = "",

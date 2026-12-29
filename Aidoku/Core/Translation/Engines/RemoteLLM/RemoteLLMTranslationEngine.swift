@@ -128,7 +128,9 @@ struct RemoteLLMTranslationEngine: ComicTranslationEngine {
         let targetName = targetLanguageDisplayName(for: targetLanguage)
         let languageGuidance = switch sourceLanguage {
             case .korean:
-                "Preserve exact speaker/subject/gender direction, Korean honorifics, colloquial endings (-래도, -는데, -잖아, -네), slang, adult/explicit dialogue accurately without softening or literalizing, and connect split sentences across bubbles."
+                "Preserve exact speaker/subject/gender direction, Korean honorifics, colloquial endings "
+                    + "(-래도, -는데, -잖아, -네), slang, adult/explicit dialogue accurately without "
+                    + "softening or literalizing, and connect split sentences across bubbles."
             case .japanese:
                 "Resolve omitted Japanese subjects, sentence-ending particles, slang, and sound effects into natural dialogue without softening."
             case .chineseSimplified, .chineseTraditional:
@@ -144,7 +146,6 @@ struct RemoteLLMTranslationEngine: ComicTranslationEngine {
             + "Never output \(sourceLanguage.displayName), notes, explanations, or markdown asterisks around sound effects."
     }
 
-    // swiftlint:disable:next function_parameter_count
     static func buildBatchPrompt(
         bubbles: [OCRTextBubble],
         previousLines: [String],
@@ -187,7 +188,6 @@ struct RemoteLLMTranslationEngine: ComicTranslationEngine {
         return sections.joined(separator: "\n\n")
     }
 
-    // swiftlint:disable:next function_parameter_count
     static func buildSinglePrompt(
         bubble: OCRTextBubble,
         previousLines: [String],

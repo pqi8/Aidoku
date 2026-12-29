@@ -862,6 +862,9 @@ import Testing
         #expect(prompt.contains("Series Glossary (keep consistent):\n- Oppa\n- Hyeyoon"))
         #expect(prompt.contains("- 피하는 것 같은데? => You're avoiding me, aren't you?"))
         #expect(!prompt.contains("Fallback line"))
-        #expect(prompt.contains("Upcoming next bubbles (context ONLY — do NOT translate or merge their meaning into the current bubbles):\n- 깜박했단 말이에요!!"))
+        let expectedLookahead = "Upcoming next bubbles "
+            + "(context ONLY — do NOT translate or merge their meaning into the current bubbles):\n"
+            + "- 깜박했단 말이에요!!"
+        #expect(prompt.contains(expectedLookahead))
     }
 }
