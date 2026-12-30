@@ -1500,13 +1500,47 @@ private func makeTranslationTextPageImage(
         #expect(singlePrompt.contains("English"))
     }
 
-    @Test("Configures Gemma 4 E4B & E2B Aidoku v6.2 local models as defaults with Gemma 4 formatting")
+    @Test("Configures Gemma 4 E4B Aidoku v7.1 (Q5 default, Q4 option) with rich prompts and no Pass-2 polish")
+    func gemma4AidokuV71LocalModelIntegration() {
+        let q5 = LocalLLMModel.gemma4_E4B_Aidoku_v7_1_Q5
+        let q4 = LocalLLMModel.gemma4_E4B_Aidoku_v7_1_Q4
+        #expect(LocalLLMModel.allCases.first == q5)
+        #expect(LocalLLMModel.allCases.contains(q4))
+        #expect(TranslationSettings().localModel.defaultValue == q5)
+        #expect(q5.displayName == "Gemma 4 E4B Aidoku v7.1 (Q5)")
+        #expect(q4.displayName == "Gemma 4 E4B Aidoku v7.1 (Q4)")
+        #expect(q5.chatFormat == .gemma4)
+        #expect(q4.chatFormat == .gemma4)
+        #expect(q5.filename == "Gemma4-E4B-Aidoku-v7.1-Q5_K_M.gguf")
+        #expect(q4.filename == "Gemma4-E4B-Aidoku-v7.1-Q4_K_M.gguf")
+        #expect(q5.approximateBytes == 5_723_992_992)
+        #expect(q4.approximateBytes == 5_302_268_832)
+        #expect(q5.engineId == "local-gguf-gemma4-e4b-aidoku-v7.1-q5")
+        #expect(q4.engineId == "local-gguf-gemma4-e4b-aidoku-v7.1-q4")
+        #expect(q5.usesRichV6Prompts)
+        #expect(q4.usesRichV6Prompts)
+        #expect(!q5.supportsScenePolish)
+        #expect(!q4.supportsScenePolish)
+        #expect(
+            LocalLLMModel.resolvedDownloadURL(
+                for: q5,
+                serverBaseURL: " 192.168.50.77:11436/ "
+            ).absoluteString == "http://192.168.50.77:11436/Gemma4-E4B-Aidoku-v7.1-Q5_K_M.gguf"
+        )
+        #expect(
+            LocalLLMModel.resolvedDownloadURL(
+                for: q4,
+                serverBaseURL: " 192.168.50.77:11436/ "
+            ).absoluteString == "http://192.168.50.77:11436/Gemma4-E4B-Aidoku-v7.1-Q4_K_M.gguf"
+        )
+    }
+
+    @Test("Keeps Gemma 4 E4B & E2B Aidoku v6.2 local models available with Gemma 4 formatting")
     func gemma4AidokuV62LocalModelIntegration() {
         let e4b = LocalLLMModel.gemma4_E4B_Aidoku_v6_2_Q4
         let e2b = LocalLLMModel.gemma4_E2B_Aidoku_v6_2_Q4
-        #expect(LocalLLMModel.allCases.first == e4b)
+        #expect(LocalLLMModel.allCases.contains(e4b))
         #expect(LocalLLMModel.allCases.contains(e2b))
-        #expect(TranslationSettings().localModel.defaultValue == e4b)
         #expect(e4b.displayName == "Gemma 4 E4B Aidoku v6.2 (Q4)")
         #expect(e2b.displayName == "Gemma 4 E2B Aidoku v6.2 (Q4)")
         #expect(e4b.chatFormat == .gemma4)

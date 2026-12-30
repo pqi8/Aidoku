@@ -36,7 +36,7 @@ struct TranslationSettings: Sendable {
         return nil
     })
     let engine = SettingsKey<TranslationEngineMode>("Translation.engine", default: .automatic)
-    let localModel = SettingsKey<LocalLLMModel>("Translation.localModel", default: .gemma4_E4B_Aidoku_v6_2_Q4)
+    let localModel = SettingsKey<LocalLLMModel>("Translation.localModel", default: .gemma4_E4B_Aidoku_v7_1_Q5)
     let localModelServerURL = SettingsKey<String>("Translation.localModelServerURL", default: "http://192.168.50.77:11436")
     let remoteURL = SettingsKey<String>("Translation.remoteURL", default: "http://192.168.50.77:11434")
     let remoteTailscaleURL = SettingsKey<String>("Translation.remoteTailscaleURL", default: "")

@@ -134,7 +134,7 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
         glossaryTerms: [String] = []
     ) async throws -> [String]? {
         try Task.checkCancellation()
-        guard model.usesRichV6Prompts,
+        guard model.supportsScenePolish,
               LlamaCPPModelManager.isDownloaded(model),
               sourceTexts.count > 1,
               sourceTexts.count == draftTranslations.count

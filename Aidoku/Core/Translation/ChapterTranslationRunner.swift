@@ -217,7 +217,7 @@ final class ChapterTranslationRunner {
                     consecutiveFailures = 0
                     completedIndices.insert(nextIndex)
                     publishProgress(completed: completedIndices.count, total: imagePages.count, isRunning: true)
-                    if mode == .localLLM, AppSettings.translation.localModel.get().usesRichV6Prompts {
+                    if mode == .localLLM, AppSettings.translation.localModel.get().supportsScenePolish {
                         pendingPolishPageIds.append(page.comicTranslationIdentifier())
                         if pendingPolishPageIds.count >= 3 {
                             let windowIds = pendingPolishPageIds
@@ -254,7 +254,7 @@ final class ChapterTranslationRunner {
         }
 
         if !Task.isCancelled, activeRunKey == runKey, pendingPolishPageIds.count >= 2,
-           mode == .localLLM, AppSettings.translation.localModel.get().usesRichV6Prompts
+           mode == .localLLM, AppSettings.translation.localModel.get().supportsScenePolish
         {
             _ = await ComicTranslationService.shared.polishCachedChapterScene(
                 pageIdentifiers: pendingPolishPageIds,

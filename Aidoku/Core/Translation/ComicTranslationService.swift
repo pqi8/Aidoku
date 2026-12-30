@@ -597,7 +597,7 @@ actor ComicTranslationService {
     ) async -> Int {
         guard mode == .localLLM, !pageIdentifiers.isEmpty else { return 0 }
         let localModel = AppSettings.translation.localModel.get()
-        guard localModel.usesRichV6Prompts, LlamaCPPModelManager.isDownloaded(localModel) else {
+        guard localModel.supportsScenePolish, LlamaCPPModelManager.isDownloaded(localModel) else {
             return 0
         }
 

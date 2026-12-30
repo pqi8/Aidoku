@@ -8,6 +8,8 @@
 import Foundation
 
 enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable {
+    case gemma4_E4B_Aidoku_v7_1_Q5 = "gemma4-e4b-aidoku-v7.1-q5"
+    case gemma4_E4B_Aidoku_v7_1_Q4 = "gemma4-e4b-aidoku-v7.1-q4"
     case gemma4_E4B_Aidoku_v6_2_Q4 = "gemma4-e4b-aidoku-v6.2-q4"
     case gemma4_E2B_Aidoku_v6_2_Q4 = "gemma4-e2b-aidoku-v6.2-q4"
     case gemma4_E4B_Aidoku_v5_IQ4 = "gemma4-e4b-aidoku-v5-iq4"
@@ -47,7 +49,8 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     static func resolvedDownloadURL(for model: LocalLLMModel, serverBaseURL: String) -> URL {
         switch model {
-            case .gemma4_E4B_Aidoku_v6_2_Q4, .gemma4_E2B_Aidoku_v6_2_Q4,
+            case .gemma4_E4B_Aidoku_v7_1_Q5, .gemma4_E4B_Aidoku_v7_1_Q4,
+                 .gemma4_E4B_Aidoku_v6_2_Q4, .gemma4_E2B_Aidoku_v6_2_Q4,
                  .gemma4_E4B_Aidoku_v5_IQ4, .gemma4_E2B_Aidoku_v5_Q4,
                  .qwen35_4B_Aidoku_v4_Q4, .qwen35_4B_Aidoku_v3_Q4, .qwen3_4B_Aidoku_v2_Q4:
                 let base = normalizedServerBaseURL(serverBaseURL)
@@ -70,6 +73,8 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var displayName: String {
         switch self {
+            case .gemma4_E4B_Aidoku_v7_1_Q5: "Gemma 4 E4B Aidoku v7.1 (Q5)"
+            case .gemma4_E4B_Aidoku_v7_1_Q4: "Gemma 4 E4B Aidoku v7.1 (Q4)"
             case .gemma4_E4B_Aidoku_v6_2_Q4: "Gemma 4 E4B Aidoku v6.2 (Q4)"
             case .gemma4_E2B_Aidoku_v6_2_Q4: "Gemma 4 E2B Aidoku v6.2 (Q4)"
             case .gemma4_E4B_Aidoku_v5_IQ4: "Gemma 4 E4B Aidoku v5 (IQ4)"
@@ -86,7 +91,9 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var subtitle: String {
         switch self {
-            case .gemma4_E4B_Aidoku_v6_2_Q4: "Fine-tuned Gemma 4 E4B KO/ES manhwa (SFT+DPO+imatrix) · ~5.30 GB · Best quality"
+            case .gemma4_E4B_Aidoku_v7_1_Q5: "26B-distilled Gemma 4 E4B KO/ES manhwa (SFT+DPO+imatrix) · ~5.72 GB · Best quality"
+            case .gemma4_E4B_Aidoku_v7_1_Q4: "26B-distilled Gemma 4 E4B KO/ES manhwa (SFT+DPO+imatrix) · ~5.30 GB · Lower RAM"
+            case .gemma4_E4B_Aidoku_v6_2_Q4: "Fine-tuned Gemma 4 E4B KO/ES manhwa (SFT+DPO+imatrix) · ~5.30 GB · Previous v6.2"
             case .gemma4_E2B_Aidoku_v6_2_Q4: "Fine-tuned Gemma 4 E2B KO/ES manhwa (DPO+imatrix) · ~3.42 GB · Fast & compact"
             case .gemma4_E4B_Aidoku_v5_IQ4: "Fine-tuned Gemma 4 E4B KO/ES manhwa (SFT+DPO) · ~5.06 GB · Previous v5"
             case .gemma4_E2B_Aidoku_v5_Q4: "Fine-tuned Gemma 4 E2B KO/ES manhwa · ~3.42 GB · Previous v5"
@@ -102,6 +109,8 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var filename: String {
         switch self {
+            case .gemma4_E4B_Aidoku_v7_1_Q5: "Gemma4-E4B-Aidoku-v7.1-Q5_K_M.gguf"
+            case .gemma4_E4B_Aidoku_v7_1_Q4: "Gemma4-E4B-Aidoku-v7.1-Q4_K_M.gguf"
             case .gemma4_E4B_Aidoku_v6_2_Q4: "Gemma4-E4B-Aidoku-v6.2-Q4_K_M.gguf"
             case .gemma4_E2B_Aidoku_v6_2_Q4: "Gemma4-E2B-Aidoku-v6.2-Q4_K_M.gguf"
             case .gemma4_E4B_Aidoku_v5_IQ4: "Gemma4-E4B-Aidoku-v5-IQ4_XS.gguf"
@@ -122,6 +131,8 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var approximateBytes: Int64 {
         switch self {
+            case .gemma4_E4B_Aidoku_v7_1_Q5: 5_723_992_992
+            case .gemma4_E4B_Aidoku_v7_1_Q4: 5_302_268_832
             case .gemma4_E4B_Aidoku_v6_2_Q4: 5_302_268_832
             case .gemma4_E2B_Aidoku_v6_2_Q4: 3_416_114_496
             case .gemma4_E4B_Aidoku_v5_IQ4: 5_057_873_504
@@ -138,7 +149,8 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
 
     var chatFormat: ChatFormat {
         switch self {
-            case .gemma4_E4B_Aidoku_v6_2_Q4, .gemma4_E2B_Aidoku_v6_2_Q4,
+            case .gemma4_E4B_Aidoku_v7_1_Q5, .gemma4_E4B_Aidoku_v7_1_Q4,
+                 .gemma4_E4B_Aidoku_v6_2_Q4, .gemma4_E2B_Aidoku_v6_2_Q4,
                  .gemma4_E4B_Aidoku_v5_IQ4, .gemma4_E2B_Aidoku_v5_Q4: .gemma4
             case .qwen35_4B_Aidoku_v4_Q4, .qwen35_4B_Aidoku_v3_Q4, .qwen3_4B_Aidoku_v2_Q4: .qwen3
             case .exaone4_1_2B_Q4, .exaone4_1_2B_Q8: .exaone4
@@ -148,6 +160,14 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
     }
 
     var usesRichV6Prompts: Bool {
+        switch self {
+            case .gemma4_E4B_Aidoku_v7_1_Q5, .gemma4_E4B_Aidoku_v7_1_Q4: true
+            default: false
+        }
+    }
+
+    /// Pass-2 multi-page scene localization polish requires a model trained on editor prompts.
+    var supportsScenePolish: Bool {
         false
     }
 }
