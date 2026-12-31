@@ -222,7 +222,7 @@ struct MangaView: View {
                         navigationController.isToolbarHidden = false
                         navigationController.toolbar.alpha = 1
                         if #available(iOS 26.0, *) {
-                            navigationController.tabBarController?.isTabBarHidden = true
+                            (navigationController.tabBarController as? TabBarController)?.setTabBarHidden(true)
                         }
                     }
                 } else {
@@ -230,7 +230,7 @@ struct MangaView: View {
                     UIView.animate(withDuration: 0.3) {
                         navigationController.toolbar.alpha = 0
                         if #available(iOS 26.0, *) {
-                            navigationController.tabBarController?.isTabBarHidden = false
+                            (navigationController.tabBarController as? TabBarController)?.setTabBarHidden(false)
                         }
                     } completion: { _ in
                         navigationController.isToolbarHidden = true
@@ -242,10 +242,16 @@ struct MangaView: View {
                     source: viewModel.source,
                     manga: {
                         var mangaWithFilteredChapters = viewModel.manga
-                        mangaWithFilteredChapters.chapters = if viewModel.chapterSortAscending {
-                            viewModel.chapters.reversed()
+                        // chapters that are only downloaded are read in order with each other
+                        let chapters = if viewModel.otherDownloadedChapters.contains(chapter) {
+                            viewModel.otherDownloadedChapters
                         } else {
                             viewModel.chapters
+                        }
+                        mangaWithFilteredChapters.chapters = if viewModel.chapterSortAscending {
+                            chapters.reversed()
+                        } else {
+                            chapters
                         }
                         return mangaWithFilteredChapters
                     }(),
