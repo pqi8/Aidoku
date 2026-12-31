@@ -8,6 +8,8 @@ steps:
       paths:
         - ".bk-cache/DerivedData-release"
         - ".bk-cache/SourcePackages"
+    artifact_paths:
+      - "build/aidoku.xcarchive.tar.gz"
     command: |
       set -euo pipefail
       xcodebuild -version
@@ -61,3 +63,7 @@ steps:
         archive
       test -d build/Aidoku.xcarchive/Products/Applications/Aidoku.app
       echo "Verified Aidoku.app bundle inside Aidoku.xcarchive"
+      if [ "$${BUILDKITE_BRANCH:-}" = "app-library" ]; then
+        COPYFILE_DISABLE=1 tar -czf build/aidoku.xcarchive.tar.gz -C build Aidoku.xcarchive
+        ls -lh build/aidoku.xcarchive.tar.gz
+      fi
