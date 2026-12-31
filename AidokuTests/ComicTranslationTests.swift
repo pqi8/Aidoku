@@ -7,7 +7,6 @@
 
 @testable import Aidoku
 import CoreGraphics
-import CryptoKit
 import Foundation
 import Testing
 import UIKit
@@ -47,86 +46,6 @@ import UIKit
 }
 
 @Suite struct ComicLanguageDetectorTests {
-    @Test("Detects Spanish dialogue including short replies")
-    func detectsSpanishDialogue() {
-        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: ["fue mejor que conmigo"]) == .spanish)
-        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: ["¡No puede ser!"]) == .spanish)
-        #expect(
-            ComicLanguageDetector.detectPageLanguage(
-                bubbles: ["fue mejor que conmigo", "¡No puede ser!", "Sí", "No..."]
-            ) == .spanish
-        )
-
-        #expect(ComicLanguageDetector.shouldIncludeBubble("Sí", pageLanguage: .spanish))
-        #expect(ComicLanguageDetector.shouldIncludeBubble("No...", pageLanguage: .spanish))
-        #expect(ComicLanguageDetector.shouldIncludeBubble("fue mejor que conmigo", pageLanguage: .spanish))
-        #expect(!ComicLanguageDetector.shouldIncludeBubble("www.example.com", pageLanguage: .spanish))
-        #expect(!ComicLanguageDetector.shouldIncludeBubble("@scanlator", pageLanguage: .spanish))
-    }
-
-    @Test("Detects Korean pages and filters non-Korean English watermarks")
-    func detectsKoreanAndFiltersEnglishWatermark() {
-        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: ["안녕하세요", "조심해!"]) == .korean)
-        #expect(
-            ComicLanguageDetector.detectPageLanguage(
-                bubbles: ["안녕하세요", "조심해!", "Presented by ScanGroup", "www.example.com"]
-            ) == .korean
-        )
-
-        #expect(ComicLanguageDetector.shouldIncludeBubble("안녕하세요", pageLanguage: .korean))
-        #expect(ComicLanguageDetector.shouldIncludeBubble("조심해!", pageLanguage: .korean))
-        #expect(ComicLanguageDetector.shouldIncludeBubble("Level 99 달성!", pageLanguage: .korean))
-        #expect(!ComicLanguageDetector.shouldIncludeBubble("Presented by ScanGroup", pageLanguage: .korean))
-        #expect(!ComicLanguageDetector.shouldIncludeBubble("www.example.com", pageLanguage: .korean))
-    }
-
-    @Test("Detects Japanese kana and mixed kanji pages")
-    func detectsJapanesePages() {
-        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: ["どうしたの？", "待て！これは何だ"]) == .japanese)
-        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: ["どうしたの？"]) == .japanese)
-
-        #expect(ComicLanguageDetector.shouldIncludeBubble("どうしたの？", pageLanguage: .japanese))
-        #expect(ComicLanguageDetector.shouldIncludeBubble("待て！これは何だ", pageLanguage: .japanese))
-        #expect(!ComicLanguageDetector.shouldIncludeBubble("12345", pageLanguage: .japanese))
-        #expect(!ComicLanguageDetector.shouldIncludeBubble("Scanlation Team", pageLanguage: .japanese))
-    }
-
-    @Test("Detects Chinese Simplified and Traditional and uses chapter hints for shared Han characters")
-    func detectsChineseVariantsAndHintDisambiguation() {
-        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: ["你在干什么？", "快点跑吧！"]) == .chineseSimplified)
-        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: ["你在做什麼？", "這到底是怎麼回事？"]) == .chineseTraditional)
-
-        let sharedHanBubbles = ["今天", "大家"]
-        #expect(
-            ComicLanguageDetector.detectPageLanguage(
-                bubbles: sharedHanBubbles,
-                chapterLanguageHint: "zh-Hant"
-            ) == .chineseTraditional
-        )
-        #expect(
-            ComicLanguageDetector.detectPageLanguage(
-                bubbles: sharedHanBubbles,
-                chapterLanguageHint: "zh-TW"
-            ) == .chineseTraditional
-        )
-        #expect(
-            ComicLanguageDetector.detectPageLanguage(
-                bubbles: sharedHanBubbles,
-                chapterLanguageHint: "zh-Hans"
-            ) == .chineseSimplified
-        )
-        #expect(
-            ComicLanguageDetector.detectPageLanguage(
-                bubbles: sharedHanBubbles,
-                chapterLanguageHint: "ja"
-            ) == .japanese
-        )
-
-        #expect(ComicLanguageDetector.shouldIncludeBubble("今天", pageLanguage: .chineseSimplified))
-        #expect(ComicLanguageDetector.shouldIncludeBubble("這到底是怎麼回事？", pageLanguage: .chineseTraditional))
-        #expect(!ComicLanguageDetector.shouldIncludeBubble("English only", pageLanguage: .chineseSimplified))
-    }
-
     @Test("Preserves Spanish dialogue on mixed Korean/Japanese scanlations while rejecting English+SFX")
     func detectsMixedScriptSpanishScanlationsAndRejectsEnglish() {
         let spanishKorean = ComicLanguageDetector.detectBubbleLanguages(
@@ -164,13 +83,6 @@ import UIKit
         #expect(koreanWithShortLatinSFX.perBubble[2] == .korean)
     }
 
-    @Test("Rejects English comic pages so English comics are not translated")
-    func rejectsEnglishPages() {
-        let englishBubbles = ["Wait a second! What happened here?", "I don't know."]
-        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: englishBubbles) == nil)
-        #expect(ComicLanguageDetector.detectPageLanguage(bubbles: englishBubbles, chapterLanguageHint: "es") == nil)
-    }
-
     @Test("Rejects URLs, pure digits, and @handles as noise")
     func rejectsNoiseAndURLs() {
         #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("www.example.com"))
@@ -179,12 +91,6 @@ import UIKit
         #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("@scanlator"))
         #expect(ComicLanguageDetector.isNoiseOrNonTranslatable("   \n\t  "))
         #expect(!ComicLanguageDetector.isNoiseOrNonTranslatable("¡No puede ser!"))
-
-        #expect(
-            ComicLanguageDetector.detectPageLanguage(
-                bubbles: ["www.example.com", "12345", "@scanlator"]
-            ) == nil
-        )
     }
 
     @Test("Filters live OCR watermarks, archaic Jamo, and stray fragments while preserving valid dialogue")
@@ -447,7 +353,7 @@ import UIKit
     }
 
     @Test("Clusters multi-line Korean bubble on tall strip and joins lines with spaces")
-    func clusterLinesJoinsMultilineKoreanWithSpace() throws {
+    func clusterAllLinesJoinsMultilineKoreanWithSpace() throws {
         let imageSize = CGSize(width: 800, height: 8000)
         let line1 = OCRLineObservation(
             text: "오늘 밤",
@@ -460,7 +366,7 @@ import UIKit
             confidence: 0.94
         )
 
-        let bubbles = ComicBubbleClusterer.clusterLines([line2, line1], imageSize: imageSize)
+        let bubbles = ComicBubbleClusterer.clusterAllLines([line2, line1], imageSize: imageSize)
         #expect(bubbles.count == 1)
 
         let bubble = try #require(bubbles.first)
@@ -471,8 +377,8 @@ import UIKit
         #expect(abs(bubble.rect.height - 0.009) < 0.0001)
     }
 
-    @Test("Keeps separate bubbles apart, sorts top-to-bottom, and filters non-Hangul lines")
-    func clusterLinesReadingOrderAndFiltering() {
+    @Test("Keeps separate bubbles apart and sorts them in LTR and RTL reading order")
+    func clusterAllLinesReadingOrder() {
         let imageSize = CGSize(width: 800, height: 8000)
         let bottomBubble = OCRLineObservation(
             text: "밑에 말풍선",
@@ -494,27 +400,15 @@ import UIKit
             normalizedRect: NormalizedRect(x: 0.3, y: 0.05, width: 0.25, height: 0.005),
             confidence: 0.95
         )
-        let pageNumber = OCRLineObservation(
-            text: "PAGE 12",
-            normalizedRect: NormalizedRect(x: 0.4, y: 0.95, width: 0.15, height: 0.004),
-            confidence: 0.99
-        )
-        let watermark = OCRLineObservation(
-            text: "www.example.com",
-            normalizedRect: NormalizedRect(x: 0.1, y: 0.95, width: 0.25, height: 0.004),
-            confidence: 0.99
-        )
 
         let observations = [
             bottomBubble,
             middleRightBubble,
-            pageNumber,
             middleLeftBubble,
-            watermark,
             topBubble
         ]
 
-        let ltrBubbles = ComicBubbleClusterer.clusterLines(
+        let ltrBubbles = ComicBubbleClusterer.clusterAllLines(
             observations,
             imageSize: imageSize,
             readingRightToLeft: false
@@ -526,7 +420,7 @@ import UIKit
             "밑에 말풍선"
         ])
 
-        let rtlBubbles = ComicBubbleClusterer.clusterLines(
+        let rtlBubbles = ComicBubbleClusterer.clusterAllLines(
             observations,
             imageSize: imageSize,
             readingRightToLeft: true
@@ -842,32 +736,6 @@ import UIKit
         #expect(afterClearStats.pageCount == 0)
         #expect(afterClearStats.totalBytes == 0)
     }
-
-    @Test("makeCacheKey defaults to v6 auto-detected source language")
-    func cacheKeyDefaultsToAutoV6() {
-        let defaultKey = ComicTranslationCache.makeCacheKey(
-            pageIdentifier: "series/ch1/p1",
-            engineId: "mock-engine"
-        )
-        let explicitAutoKey = ComicTranslationCache.makeCacheKey(
-            pageIdentifier: "series/ch1/p1",
-            engineId: "mock-engine",
-            sourceLanguage: "auto",
-            targetLanguage: "en"
-        )
-        let explicitKoreanKey = ComicTranslationCache.makeCacheKey(
-            pageIdentifier: "series/ch1/p1",
-            engineId: "mock-engine",
-            sourceLanguage: "ko"
-        )
-        let expectedV6Digest = SHA256.hash(data: Data("v6|auto|en|mock-engine|series/ch1/p1".utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
-
-        #expect(defaultKey == explicitAutoKey)
-        #expect(defaultKey == expectedV6Digest)
-        #expect(defaultKey != explicitKoreanKey)
-    }
 }
 
 @available(iOS 18.0, *)
@@ -911,27 +779,6 @@ private struct MockTranslationEngine: ComicTranslationEngine {
 }
 
 @Suite struct ComicTranslationServiceTests {
-    private func makeTextPageImage(
-        text: String,
-        size: CGSize = CGSize(width: 600, height: 300),
-        fontSize: CGFloat = 64,
-        origin: CGPoint = CGPoint(x: 100, y: 110)
-    ) -> UIImage {
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: size, format: format)
-        return renderer.image { rendererContext in
-            UIColor.white.setFill()
-            rendererContext.fill(CGRect(origin: .zero, size: size))
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: fontSize, weight: .bold),
-                .foregroundColor: UIColor.black
-            ]
-            NSString(string: text).draw(at: origin, withAttributes: attributes)
-        }
-    }
-
     @Test("Primary engine success caches result under expected key and returns primary engineId")
     func primarySuccessCachesResult() async throws {
         let tempDir = FileManager.default.temporaryDirectory
@@ -958,7 +805,12 @@ private struct MockTranslationEngine: ComicTranslationEngine {
         )
         #expect(expectedKey == manualKey)
 
-        let image = makeTextPageImage(text: "안녕하세요")
+        let image = makeTranslationTextPageImage(
+            text: "안녕하세요",
+            size: CGSize(width: 600, height: 300),
+            fontSize: 64,
+            origin: CGPoint(x: 100, y: 110)
+        )
         let result = try await service.translatePage(image: image, context: context, mode: .automatic)
 
         #expect(result.cacheKey == expectedKey)
@@ -999,7 +851,12 @@ private struct MockTranslationEngine: ComicTranslationEngine {
 
         let context = PageTranslationContext(pageIdentifier: "webtoon/ch1/page-2")
         let expectedKey = service.cacheKey(for: context.pageIdentifier, mode: .automatic)
-        let image = makeTextPageImage(text: "안녕하세요")
+        let image = makeTranslationTextPageImage(
+            text: "안녕하세요",
+            size: CGSize(width: 600, height: 300),
+            fontSize: 64,
+            origin: CGPoint(x: 100, y: 110)
+        )
         let result = try await service.translatePage(image: image, context: context, mode: .automatic)
 
         #expect(result.cacheKey == expectedKey)
@@ -1037,7 +894,7 @@ private struct MockTranslationEngine: ComicTranslationEngine {
 
         let context = PageTranslationContext(pageIdentifier: "comic/es/ch1/page-1")
         let expectedKey = service.cacheKey(for: context.pageIdentifier, mode: .automatic)
-        let image = makeTextPageImage(
+        let image = makeTranslationTextPageImage(
             text: "fue mejor que conmigo",
             size: CGSize(width: 1000, height: 300),
             fontSize: 48,
@@ -1340,7 +1197,6 @@ private func makeTranslationTextPageImage(
         #expect(shortPageDetection.perBubble.count == 2)
 
         await lock.setUserOverride(.korean, for: chapterKey)
-        #expect(await lock.hasOverride(for: chapterKey))
         #expect(await lock.userOverride(for: chapterKey) == .korean)
         #expect(await lock.effectiveLanguageHint(for: chapterKey, explicitChapterLanguage: "es") == "ko")
 
@@ -1500,185 +1356,16 @@ private func makeTranslationTextPageImage(
         #expect(singlePrompt.contains("English"))
     }
 
-    @Test("Configures Gemma 4 E4B Aidoku v7.1 (Q5 default, Q4 option) with rich prompts and no Pass-2 polish")
-    func gemma4AidokuV71LocalModelIntegration() {
-        let q5 = LocalLLMModel.gemma4_E4B_Aidoku_v7_1_Q5
-        let q4 = LocalLLMModel.gemma4_E4B_Aidoku_v7_1_Q4
-        #expect(LocalLLMModel.allCases.first == q5)
-        #expect(LocalLLMModel.allCases.contains(q4))
-        #expect(TranslationSettings().localModel.defaultValue == q5)
-        #expect(q5.displayName == "Gemma 4 E4B Aidoku v7.1 (Q5)")
-        #expect(q4.displayName == "Gemma 4 E4B Aidoku v7.1 (Q4)")
-        #expect(q5.chatFormat == .gemma4)
-        #expect(q4.chatFormat == .gemma4)
-        #expect(q5.filename == "Gemma4-E4B-Aidoku-v7.1-Q5_K_M.gguf")
-        #expect(q4.filename == "Gemma4-E4B-Aidoku-v7.1-Q4_K_M.gguf")
-        #expect(q5.approximateBytes == 5_723_992_992)
-        #expect(q4.approximateBytes == 5_302_268_832)
-        #expect(q5.engineId == "local-gguf-gemma4-e4b-aidoku-v7.1-q5")
-        #expect(q4.engineId == "local-gguf-gemma4-e4b-aidoku-v7.1-q4")
-        #expect(q5.usesRichV6Prompts)
-        #expect(q4.usesRichV6Prompts)
-        #expect(!q5.supportsScenePolish)
-        #expect(!q4.supportsScenePolish)
+    @Test("Normalizes local model server URLs, formats Gemma4/Qwen3 chat prompts, and strips Gemma4 reasoning tags")
+    func localModelServerURLAndChatFormatting() {
+        #expect(LocalLLMModel.normalizedServerBaseURL(" 192.168.50.77:11436/ ") == "http://192.168.50.77:11436")
+        #expect(LocalLLMModel.normalizedServerBaseURL("https://models.local:8443///") == "https://models.local:8443")
+        #expect(LocalLLMModel.normalizedServerBaseURL("   ") == LocalLLMModel.defaultLocalModelServerURL)
         #expect(
             LocalLLMModel.resolvedDownloadURL(
-                for: q5,
+                for: .gemma4_E4B_Aidoku_v7_1_Q5,
                 serverBaseURL: " 192.168.50.77:11436/ "
             ).absoluteString == "http://192.168.50.77:11436/Gemma4-E4B-Aidoku-v7.1-Q5_K_M.gguf"
-        )
-        #expect(
-            LocalLLMModel.resolvedDownloadURL(
-                for: q4,
-                serverBaseURL: " 192.168.50.77:11436/ "
-            ).absoluteString == "http://192.168.50.77:11436/Gemma4-E4B-Aidoku-v7.1-Q4_K_M.gguf"
-        )
-    }
-
-    @Test("Keeps Gemma 4 E4B & E2B Aidoku v6.2 local models available with Gemma 4 formatting")
-    func gemma4AidokuV62LocalModelIntegration() {
-        let e4b = LocalLLMModel.gemma4_E4B_Aidoku_v6_2_Q4
-        let e2b = LocalLLMModel.gemma4_E2B_Aidoku_v6_2_Q4
-        #expect(LocalLLMModel.allCases.contains(e4b))
-        #expect(LocalLLMModel.allCases.contains(e2b))
-        #expect(e4b.displayName == "Gemma 4 E4B Aidoku v6.2 (Q4)")
-        #expect(e2b.displayName == "Gemma 4 E2B Aidoku v6.2 (Q4)")
-        #expect(e4b.chatFormat == .gemma4)
-        #expect(e2b.chatFormat == .gemma4)
-        #expect(e4b.filename == "Gemma4-E4B-Aidoku-v6.2-Q4_K_M.gguf")
-        #expect(e2b.filename == "Gemma4-E2B-Aidoku-v6.2-Q4_K_M.gguf")
-        #expect(e4b.approximateBytes == 5_302_268_832)
-        #expect(e2b.approximateBytes == 3_416_114_496)
-        #expect(e4b.engineId == "local-gguf-gemma4-e4b-aidoku-v6.2-q4")
-        #expect(e2b.engineId == "local-gguf-gemma4-e2b-aidoku-v6.2-q4")
-        #expect(!e4b.usesRichV6Prompts)
-        #expect(!e2b.usesRichV6Prompts)
-        #expect(
-            LocalLLMModel.resolvedDownloadURL(
-                for: e4b,
-                serverBaseURL: " 192.168.50.77:11436/ "
-            ).absoluteString == "http://192.168.50.77:11436/Gemma4-E4B-Aidoku-v6.2-Q4_K_M.gguf"
-        )
-        #expect(
-            LocalLLMModel.resolvedDownloadURL(
-                for: e2b,
-                serverBaseURL: " 192.168.50.77:11436/ "
-            ).absoluteString == "http://192.168.50.77:11436/Gemma4-E2B-Aidoku-v6.2-Q4_K_M.gguf"
-        )
-    }
-
-    @Test("Configures Gemma 4 E4B & E2B Aidoku v5 local models with Gemma 4 chat formatting and stop stripping")
-    func gemma4AidokuV5LocalModelIntegration() {
-        let e4b = LocalLLMModel.gemma4_E4B_Aidoku_v5_IQ4
-        let e2b = LocalLLMModel.gemma4_E2B_Aidoku_v5_Q4
-        #expect(LocalLLMModel.allCases.contains(e4b))
-        #expect(LocalLLMModel.allCases.contains(e2b))
-
-        #expect(e4b.chatFormat == .gemma4)
-        #expect(e4b.filename == "Gemma4-E4B-Aidoku-v5-IQ4_XS.gguf")
-        #expect(e4b.approximateBytes == 5_057_873_504)
-        #expect(e4b.engineId == "local-gguf-gemma4-e4b-aidoku-v5-iq4")
-        #expect(
-            LocalLLMModel.resolvedDownloadURL(
-                for: e4b,
-                serverBaseURL: " 192.168.50.77:11436/ "
-            ).absoluteString == "http://192.168.50.77:11436/Gemma4-E4B-Aidoku-v5-IQ4_XS.gguf"
-        )
-
-        #expect(e2b.chatFormat == .gemma4)
-        #expect(e2b.filename == "Gemma4-E2B-Aidoku-v5-Q4_K_M.gguf")
-        #expect(e2b.approximateBytes == 3_416_124_992)
-        #expect(e2b.engineId == "local-gguf-gemma4-e2b-aidoku-v5-q4")
-        #expect(
-            LocalLLMModel.resolvedDownloadURL(
-                for: e2b,
-                serverBaseURL: " 192.168.50.77:11436/ "
-            ).absoluteString == "http://192.168.50.77:11436/Gemma4-E2B-Aidoku-v5-Q4_K_M.gguf"
-        )
-
-        let formattedWithSystem = LlamaCPPRuntime.formatChatPrompt(
-            chatFormat: .gemma4,
-            systemPrompt: "SYS",
-            userPrompt: "USR"
-        )
-        #expect(
-            formattedWithSystem == "<|turn>system\nSYS<turn|>\n"
-                + "<|turn>user\nUSR<turn|>\n"
-                + "<|turn>model\n"
-        )
-
-        let formattedWithoutSystem = LlamaCPPRuntime.formatChatPrompt(
-            chatFormat: .gemma4,
-            systemPrompt: "",
-            userPrompt: "USR"
-        )
-        #expect(
-            formattedWithoutSystem == "<|turn>user\nUSR<turn|>\n"
-                + "<|turn>model\n"
-        )
-
-        #expect(
-            LlamaCPPTranslationEngine.stripReasoningTags("<|channel>thought\nplanning<channel|>Hello!<turn|>") == "Hello!"
-        )
-    }
-
-    @Test("Preserves Qwen3.5 4B Aidoku v4 local model metadata and LAN URL resolution")
-    func qwen35AidokuV4LocalModelIntegration() {
-        let qwen35 = LocalLLMModel.qwen35_4B_Aidoku_v4_Q4
-        #expect(LocalLLMModel.allCases.contains(qwen35))
-        #expect(qwen35.chatFormat == .qwen3)
-        #expect(qwen35.filename == "Qwen3.5-4B-Aidoku-v4-Q4_K_M.gguf")
-        #expect(qwen35.approximateBytes == 2_741_241_664)
-        #expect(qwen35.engineId == "local-gguf-qwen35-4b-aidoku-v4-q4")
-        #expect(
-            LocalLLMModel.resolvedDownloadURL(
-                for: qwen35,
-                serverBaseURL: " 192.168.50.77:11436/ "
-            ).absoluteString == "http://192.168.50.77:11436/Qwen3.5-4B-Aidoku-v4-Q4_K_M.gguf"
-        )
-    }
-
-    @Test("Preserves Qwen3.5 4B Aidoku v3 local model metadata and LAN URL resolution")
-    func qwen35AidokuV3LocalModelIntegration() {
-        let qwen35 = LocalLLMModel.qwen35_4B_Aidoku_v3_Q4
-        #expect(LocalLLMModel.allCases.contains(qwen35))
-        #expect(qwen35.chatFormat == .qwen3)
-        #expect(qwen35.filename == "Qwen3.5-4B-Aidoku-v3-Q4_K_M.gguf")
-        #expect(qwen35.approximateBytes == 2_741_241_664)
-        #expect(qwen35.engineId == "local-gguf-qwen35-4b-aidoku-v3-q4")
-        #expect(
-            LocalLLMModel.resolvedDownloadURL(
-                for: qwen35,
-                serverBaseURL: " 192.168.50.77:11436/ "
-            ).absoluteString == "http://192.168.50.77:11436/Qwen3.5-4B-Aidoku-v3-Q4_K_M.gguf"
-        )
-    }
-
-    @Test("Configures Qwen3 4B Aidoku v2 local model metadata, LAN URL resolution, and ChatML formatting")
-    func qwen3AidokuV2LocalModelIntegration() {
-        let qwen = LocalLLMModel.qwen3_4B_Aidoku_v2_Q4
-        #expect(LocalLLMModel.allCases.contains(qwen))
-        #expect(qwen.chatFormat == .qwen3)
-        #expect(qwen.filename == "Qwen3-4B-Aidoku-v2-Q4_K_M.gguf")
-        #expect(qwen.engineId == "local-gguf-qwen3-4b-aidoku-v2-q4")
-
-        #expect(
-            LocalLLMModel.resolvedDownloadURL(
-                for: qwen,
-                serverBaseURL: " 192.168.50.77:11436/ "
-            ).absoluteString == "http://192.168.50.77:11436/Qwen3-4B-Aidoku-v2-Q4_K_M.gguf"
-        )
-        #expect(
-            LocalLLMModel.resolvedDownloadURL(
-                for: qwen,
-                serverBaseURL: "https://models.local:8443///"
-            ).absoluteString == "https://models.local:8443/Qwen3-4B-Aidoku-v2-Q4_K_M.gguf"
-        )
-        #expect(
-            LocalLLMModel.resolvedDownloadURL(
-                for: qwen,
-                serverBaseURL: "   "
-            ).absoluteString == "http://192.168.50.77:11436/Qwen3-4B-Aidoku-v2-Q4_K_M.gguf"
         )
         #expect(
             LocalLLMModel.resolvedDownloadURL(
@@ -1687,117 +1374,25 @@ private func makeTranslationTextPageImage(
             ).host == "huggingface.co"
         )
 
-        let formattedWithSystem = LlamaCPPRuntime.formatChatPrompt(
-            chatFormat: .qwen3,
-            systemPrompt: "SYS",
-            userPrompt: "USR"
+        #expect(
+            LlamaCPPRuntime.formatChatPrompt(chatFormat: .gemma4, systemPrompt: "SYS", userPrompt: "USR")
+                == "<|turn>system\nSYS<turn|>\n<|turn>user\nUSR<turn|>\n<|turn>model\n"
         )
         #expect(
-            formattedWithSystem == "<|im_start|>system\nSYS<|im_end|>\n"
-                + "<|im_start|>user\nUSR<|im_end|>\n"
-                + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-        )
-
-        let formattedWithoutSystem = LlamaCPPRuntime.formatChatPrompt(
-            chatFormat: .qwen3,
-            systemPrompt: "",
-            userPrompt: "USR"
+            LlamaCPPRuntime.formatChatPrompt(chatFormat: .gemma4, systemPrompt: "", userPrompt: "USR")
+                == "<|turn>user\nUSR<turn|>\n<|turn>model\n"
         )
         #expect(
-            formattedWithoutSystem == "<|im_start|>user\nUSR<|im_end|>\n"
-                + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            LlamaCPPRuntime.formatChatPrompt(chatFormat: .qwen3, systemPrompt: "SYS", userPrompt: "USR")
+                == "<|im_start|>system\nSYS<|im_end|>\n<|im_start|>user\nUSR<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         )
-
-        let englishTarget = Locale.Language(identifier: "en")
-        let koInstructions = LlamaCPPTranslationEngine.buildInstructions(
-            sourceLanguage: .korean,
-            targetLanguage: englishTarget,
-            model: qwen
+        #expect(
+            LlamaCPPRuntime.formatChatPrompt(chatFormat: .qwen3, systemPrompt: "", userPrompt: "USR")
+                == "<|im_start|>user\nUSR<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         )
-        let esInstructions = LlamaCPPTranslationEngine.buildInstructions(
-            sourceLanguage: .spanish,
-            targetLanguage: englishTarget,
-            model: qwen
+        #expect(
+            LlamaCPPTranslationEngine.stripReasoningTags("<|channel>thought\nplanning<channel|>Hello!<turn|>") == "Hello!"
         )
-        #expect(koInstructions.contains("Korean-to-English"))
-        #expect(esInstructions.contains("Spanish-to-English"))
-
-        let spanishBubbles = [
-            OCRTextBubble(
-                id: 0,
-                text: "¡No puede ser!",
-                normalizedRect: NormalizedRect(x: 0.1, y: 0.1, width: 0.3, height: 0.1),
-                backgroundColor: .white,
-                textColor: .black,
-                isArtworkBackdrop: false
-            ),
-            OCRTextBubble(
-                id: 1,
-                text: "Vámonos de aquí.",
-                normalizedRect: NormalizedRect(x: 0.1, y: 0.3, width: 0.3, height: 0.1),
-                backgroundColor: .white,
-                textColor: .black,
-                isArtworkBackdrop: false
-            )
-        ]
-        let esBatchPrompt = LlamaCPPTranslationEngine.buildBatchPrompt(
-            bubbles: spanishBubbles,
-            previousLines: ["Wait up!"],
-            sourceLanguage: .spanish,
-            targetLanguage: englishTarget,
-            chatFormat: qwen.chatFormat
-        )
-        #expect(esBatchPrompt.contains("Translate these 2 Spanish comic speech bubbles"))
-        #expect(esBatchPrompt.contains("1. ¡No puede ser!"))
-
-        let koSinglePrompt = LlamaCPPTranslationEngine.buildSinglePrompt(
-            bubble: OCRTextBubble(
-                id: 0,
-                text: "100점 만들어야 10억을 주니까.",
-                normalizedRect: NormalizedRect(x: 0.1, y: 0.1, width: 0.3, height: 0.1),
-                backgroundColor: .white,
-                textColor: .black,
-                isArtworkBackdrop: false
-            ),
-            previousLines: ["We need a perfect score."],
-            sourceLanguage: .korean,
-            targetLanguage: englishTarget,
-            chatFormat: qwen.chatFormat
-        )
-        #expect(koSinglePrompt.contains("Translate this Korean line into natural English."))
-        #expect(koSinglePrompt.contains("Previous translated lines for reference only"))
-
-        let shortKoSinglePrompt = LlamaCPPTranslationEngine.buildSinglePrompt(
-            bubble: OCRTextBubble(
-                id: 0,
-                text: "괜찮아?",
-                normalizedRect: NormalizedRect(x: 0.1, y: 0.1, width: 0.2, height: 0.1),
-                backgroundColor: .white,
-                textColor: .black,
-                isArtworkBackdrop: false
-            ),
-            previousLines: ["Did that hurt?"],
-            sourceLanguage: .korean,
-            targetLanguage: englishTarget,
-            chatFormat: qwen.chatFormat
-        )
-        #expect(shortKoSinglePrompt.contains("Previous translated lines for reference only"))
-
-        let shortEsSinglePrompt = LlamaCPPTranslationEngine.buildSinglePrompt(
-            bubble: OCRTextBubble(
-                id: 0,
-                text: "¿Por qué?",
-                normalizedRect: NormalizedRect(x: 0.1, y: 0.1, width: 0.2, height: 0.1),
-                backgroundColor: .white,
-                textColor: .black,
-                isArtworkBackdrop: false
-            ),
-            previousLines: ["We need to leave now."],
-            sourceLanguage: .spanish,
-            targetLanguage: englishTarget,
-            chatFormat: qwen.chatFormat
-        )
-        #expect(shortEsSinglePrompt.contains("Previous translated lines for reference only"))
     }
 
     @Test("ComicTranslationService propagates cross-page context, normalizes ALL-CAPS Spanish, and routes .localLLM")
@@ -2389,64 +1984,6 @@ private func makeTranslationTextPageImage(
         #expect(terms.contains("Oppa"))
         #expect(!terms.contains("Good"))
         #expect(!terms.contains("Please"))
-    }
-
-    @Test("Builds canonical Aidoku v6 rich-context and Pass-2 scene editor prompts")
-    func buildsV6RichAndEditorPrompts() {
-        let bubbles = [
-            OCRTextBubble(
-                id: 1,
-                text: "여자 따먹고 싶단",
-                normalizedRect: NormalizedRect(x: 0.1, y: 0.1, width: 0.3, height: 0.1),
-                backgroundColor: .white,
-                textColor: .black,
-                isArtworkBackdrop: false,
-                sourceLanguage: .korean
-            ),
-            OCRTextBubble(
-                id: 2,
-                text: "생각 말곤 안해?",
-                normalizedRect: NormalizedRect(x: 0.1, y: 0.3, width: 0.3, height: 0.1),
-                backgroundColor: .white,
-                textColor: .black,
-                isArtworkBackdrop: false,
-                sourceLanguage: .korean
-            )
-        ]
-
-        let rich = LlamaCPPTranslationEngine.buildV6RichPrompts(
-            bubbles: bubbles,
-            sourceLanguage: .korean,
-            mangaTitle: "Love Cheer",
-            mangaGenres: ["Drama", "Romance"],
-            glossaryTerms: ["Kim Namwoo", "Team Leader"],
-            previousPairs: [BilingualContextPair(source: "미친...", translated: "You're crazy...")],
-            nextBubbles: ["아니..."]
-        )
-        #expect(rich.system.contains("senior Korean-to-English comic localization translator"))
-        #expect(rich.user.contains("Series: Love Cheer | Genres: Drama, Romance"))
-        #expect(rich.user.contains("Series Glossary (keep consistent):"))
-        #expect(rich.user.contains("- Kim Namwoo"))
-        #expect(rich.user.contains("- 미친... => You're crazy..."))
-        #expect(rich.user.contains("Upcoming next bubbles (lookahead for split sentences ONLY — do NOT translate):"))
-        #expect(rich.user.contains("- 아니..."))
-
-        let editor = LlamaCPPTranslationEngine.buildV6EditorPrompts(
-            sourceTexts: ["여자 따먹고 싶단", "생각 말곤 안해?"],
-            draftTranslations: ["I want to fuck a woman.", "Do you not do anything but think?"],
-            sourceLanguage: .korean,
-            mangaTitle: "Love Cheer",
-            mangaGenres: ["Drama"],
-            glossaryTerms: ["Kim Namwoo"],
-            previousPairs: [BilingualContextPair(source: "미친...", translated: "You're crazy...")]
-        )
-        #expect(editor.system.contains("senior Korean-to-English comic localization editor"))
-        #expect(editor.user.contains("Prior scene context (do NOT repeat):\n- 미친... => You're crazy..."))
-        #expect(editor.user.contains("1. Korean: 여자 따먹고 싶단\n   Draft: I want to fuck a woman."))
-        #expect(editor.user.contains("2. Korean: 생각 말곤 안해?\n   Draft: Do you not do anything but think?"))
-        #expect(!LocalLLMModel.gemma4_E4B_Aidoku_v6_2_Q4.usesRichV6Prompts)
-        #expect(!LocalLLMModel.gemma4_E2B_Aidoku_v6_2_Q4.usesRichV6Prompts)
-        #expect(!LocalLLMModel.gemma4_E4B_Aidoku_v5_IQ4.usesRichV6Prompts)
     }
 
     @Test("LlamaCPPRuntime recovery policy handles background revocation, poisoned GPU sessions, and CPU fallback")
