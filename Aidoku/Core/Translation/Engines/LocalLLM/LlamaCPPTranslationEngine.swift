@@ -18,7 +18,6 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
     private static let maxChunkSize = 5
     private static let maxContextLines = 5
     private static let maxRichContextPairs = 10
-    private static let maxEditorContextPairs = 6
 
     private static let thinkBlockRegex = try? NSRegularExpression(
         pattern: #"<think>.*?</think>"#,
@@ -120,61 +119,6 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
         }
 
         return results
-    }
-
-    /// Runs the trained v6 Pass-2 scene localization editor over a contiguous window of translated bubbles.
-    func polishScene(
-        sourceTexts: [String],
-        draftTranslations: [String],
-        sourceLanguage: ComicSourceLanguage,
-        targetLanguage: Locale.Language = Locale.Language(identifier: "en"),
-        previousPairs: [BilingualContextPair] = [],
-        mangaTitle: String? = nil,
-        mangaGenres: [String] = [],
-        glossaryTerms: [String] = []
-    ) async throws -> [String]? {
-        try Task.checkCancellation()
-        guard model.supportsScenePolish,
-              LlamaCPPModelManager.isDownloaded(model),
-              sourceTexts.count > 1,
-              sourceTexts.count == draftTranslations.count
-        else {
-            return nil
-        }
-
-        let (sysPrompt, userPrompt) = Self.buildV6EditorPrompts(
-            sourceTexts: sourceTexts,
-            draftTranslations: draftTranslations,
-            sourceLanguage: sourceLanguage,
-            targetLanguage: targetLanguage,
-            mangaTitle: mangaTitle,
-            mangaGenres: mangaGenres,
-            glossaryTerms: glossaryTerms,
-            previousPairs: previousPairs
-        )
-
-        let maxTokens = min(1024, max(384, sourceTexts.count * 64))
-        let response = try await LlamaCPPRuntime.shared.generate(
-            model: model,
-            systemPrompt: sysPrompt,
-            userPrompt: userPrompt,
-            maxTokens: maxTokens,
-            temperature: 0
-        )
-
-        guard let parsed = Self.parseBatchResponse(response, expectedCount: sourceTexts.count),
-              zip(sourceTexts, parsed).allSatisfy({ src, translated in
-                  !Self.isUntranslatedOutput(
-                      translated,
-                      originalText: src,
-                      sourceLanguage: sourceLanguage,
-                      targetLanguage: targetLanguage
-                  )
-              })
-        else {
-            return nil
-        }
-        return parsed
     }
 
     static func stripReasoningTags(_ text: String) -> String {
@@ -700,61 +644,6 @@ struct LlamaCPPTranslationEngine: ComicTranslationEngine {
                     + lookaheadLines.map { "- \($0)" }.joined(separator: "\n")
             )
         }
-
-        return (sysPrompt, sections.joined(separator: "\n\n"))
-    }
-
-    /// Canonical Aidoku v6 Pass-2 scene localization editor prompt matching `aidoku_prompts.build_v6_editor_prompts`.
-    static func buildV6EditorPrompts(
-        sourceTexts: [String],
-        draftTranslations: [String],
-        sourceLanguage: ComicSourceLanguage = .korean,
-        targetLanguage: Locale.Language = Locale.Language(identifier: "en"),
-        mangaTitle: String? = nil,
-        mangaGenres: [String] = [],
-        glossaryTerms: [String] = [],
-        previousPairs: [BilingualContextPair] = []
-    ) -> (system: String, user: String) {
-        let langName = sourceLanguage.displayName
-        let targetName = targetLanguageDisplayName(for: targetLanguage)
-        let n = sourceTexts.count
-
-        let sysPrompt = "You are a senior \(langName)-to-\(targetName) comic localization editor. "
-            + "Polish the draft \(targetName) dialogue against the original speech bubbles and story context into official comic release quality. "
-            + "Fix literal phrasing, split sentences across bubbles, omitted subjects/pronouns/gender, OCR typos, and tone mismatches; "
-            + "keep accurate natural lines intact. "
-            + "Output ONLY the final numbered \(targetName) lines (1. to \(n).) with exact 1-to-1 count and zero notes."
-
-        var sections: [String] = []
-        let cleanTitle = sanitizeLine(mangaTitle ?? "")
-        let cleanGenres = mangaGenres.prefix(5).map { sanitizeLine($0) }.filter { !$0.isEmpty }
-        if !cleanTitle.isEmpty || !cleanGenres.isEmpty {
-            var meta = cleanTitle.isEmpty ? "Series: Unknown" : "Series: \(cleanTitle)"
-            if !cleanGenres.isEmpty {
-                meta += " | Genres: \(cleanGenres.joined(separator: ", "))"
-            }
-            sections.append(meta)
-        }
-
-        let cleanGlossary = glossaryTerms.prefix(10).map { sanitizeLine($0) }.filter { !$0.isEmpty }
-        if !cleanGlossary.isEmpty {
-            sections.append("Series Glossary:\n" + cleanGlossary.map { "- \($0)" }.joined(separator: "\n"))
-        }
-
-        let ctxLines = previousPairs.suffix(maxEditorContextPairs).compactMap { pair -> String? in
-            let s = sanitizeLine(pair.source)
-            let e = sanitizeLine(pair.translated)
-            guard !s.isEmpty, !e.isEmpty else { return nil }
-            return "- \(s) => \(e)"
-        }
-        if !ctxLines.isEmpty {
-            sections.append("Prior scene context (do NOT repeat):\n" + ctxLines.joined(separator: "\n"))
-        }
-
-        let paired = zip(sourceTexts, draftTranslations).enumerated().map { idx, item in
-            "\(idx + 1). \(langName): \(sanitizeLine(item.0))\n   Draft: \(sanitizeLine(item.1))"
-        }.joined(separator: "\n")
-        sections.append("Polish these \(n) bubbles into official-quality \(targetName) (output ONLY 1. to \(n).):\n\(paired)")
 
         return (sysPrompt, sections.joined(separator: "\n\n"))
     }

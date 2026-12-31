@@ -91,10 +91,6 @@ struct TranslationSyncNetworkState: Equatable, Sendable {
     var isWiFiOrEthernet: Bool {
         usesWiFi || usesWiredEthernet
     }
-
-    var isTailscaleAvailable: Bool {
-        isSatisfied && (hasTailscaleInterface || usesOther)
-    }
 }
 
 enum TranslationSyncRoute: Equatable, Sendable {

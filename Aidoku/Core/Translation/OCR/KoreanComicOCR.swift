@@ -150,14 +150,6 @@ enum KoreanComicOCR {
         return ExtractedPage(detectedLanguage: dominant, bubbles: ocrBubbles)
     }
 
-    /// Recognizes speech-bubble text in `image`, tiling tall webtoon strips when needed.
-    static func extractBubbles(
-        from image: UIImage,
-        readingRightToLeft: Bool = false
-    ) async throws -> [OCRTextBubble] {
-        try await extractPage(from: image, readingRightToLeft: readingRightToLeft).bubbles
-    }
-
     private static func prioritizedRecognitionLanguages(chapterLanguageHint: String?) -> [Locale.Language]? {
         guard let hintIdentifier = ComicSourceLanguage.from(chapterLanguage: chapterLanguageHint)?.visionLanguageIdentifier else {
             return nil

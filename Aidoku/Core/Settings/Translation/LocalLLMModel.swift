@@ -28,7 +28,6 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
         case exaone4
         case exaone35
         case hyMT2
-        case modelTemplate
     }
 
     static let defaultLocalModelServerURL = "http://192.168.50.77:11436"
@@ -164,10 +163,5 @@ enum LocalLLMModel: String, CaseIterable, SettingsValue, Sendable, Identifiable 
             case .gemma4_E4B_Aidoku_v7_1_Q5, .gemma4_E4B_Aidoku_v7_1_Q4: true
             default: false
         }
-    }
-
-    /// Pass-2 multi-page scene localization polish requires a model trained on editor prompts.
-    var supportsScenePolish: Bool {
-        false
     }
 }

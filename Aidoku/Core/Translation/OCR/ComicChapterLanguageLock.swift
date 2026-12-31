@@ -176,12 +176,6 @@ actor ComicChapterLanguageLock {
         return entry.userOverride ?? entry.autoLockedLanguage
     }
 
-    /// Returns `true` when `chapterKey` currently has an explicit user language override.
-    func hasOverride(for chapterKey: String?) -> Bool {
-        guard let key = Self.normalizedKey(chapterKey), let entry = entries[key] else { return false }
-        return entry.userOverride != nil
-    }
-
     /// Returns the explicit user source-language override for `chapterKey`, if any.
     func userOverride(for chapterKey: String?) -> ComicSourceLanguage? {
         guard let key = Self.normalizedKey(chapterKey), let entry = entries[key] else { return nil }

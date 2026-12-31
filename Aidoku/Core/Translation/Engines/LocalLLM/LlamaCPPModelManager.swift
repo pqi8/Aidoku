@@ -1054,7 +1054,7 @@ extension LlamaCPPRuntime {
         chatFormat: LocalLLMModel.ChatFormat,
         systemPrompt: String,
         userPrompt: String
-    ) -> String? {
+    ) -> String {
         switch chatFormat {
             case .exaone4:
                 if systemPrompt.isEmpty {
@@ -1097,8 +1097,6 @@ extension LlamaCPPRuntime {
                         + "<|turn>user\n\(userPrompt)<turn|>\n"
                         + "<|turn>model\n"
                 }
-            case .modelTemplate:
-                nil
         }
     }
 
@@ -1218,9 +1216,8 @@ private extension LlamaCPPRuntime {
             llama_memory_clear(memory, true)
         }
 
-        let prompt = Self.formatPrompt(
-            model: model,
-            modelPtr: session.modelPtr,
+        let prompt = Self.formatChatPrompt(
+            chatFormat: model.chatFormat,
             systemPrompt: systemPrompt,
             userPrompt: userPrompt
         )
@@ -1533,83 +1530,6 @@ private extension LlamaCPPRuntime {
         }
 
         return Self.decodeUTF8(generatedBytes)
-    }
-
-    static func formatPrompt(
-        model: LocalLLMModel,
-        modelPtr: OpaquePointer,
-        systemPrompt: String,
-        userPrompt: String
-    ) -> String {
-        if let formatted = formatChatPrompt(
-            chatFormat: model.chatFormat,
-            systemPrompt: systemPrompt,
-            userPrompt: userPrompt
-        ) {
-            return formatted
-        }
-        return applyModelChatTemplate(
-            modelPtr: modelPtr,
-            systemPrompt: systemPrompt,
-            userPrompt: userPrompt
-        ) ?? "<|im_start|>system\n\(systemPrompt)<|im_end|>\n"
-            + "<|im_start|>user\n\(userPrompt)<|im_end|>\n"
-            + "<|im_start|>assistant\n"
-    }
-
-    static func applyModelChatTemplate(
-        modelPtr: OpaquePointer,
-        systemPrompt: String,
-        userPrompt: String
-    ) -> String? {
-        guard let templatePtr = llama_model_chat_template(modelPtr, nil) else {
-            return nil
-        }
-
-        return "system".withCString { sysRole in
-            systemPrompt.withCString { sysContent in
-                "user".withCString { userRole in
-                    userPrompt.withCString { userContent in
-                        let messages = [
-                            llama_chat_message(role: sysRole, content: sysContent),
-                            llama_chat_message(role: userRole, content: userContent)
-                        ]
-                        let initialSize = max(1024, (systemPrompt.utf8.count + userPrompt.utf8.count) * 2 + 256)
-                        var buffer = [CChar](repeating: 0, count: initialSize)
-                        var written = messages.withUnsafeBufferPointer { msgBuffer in
-                            llama_chat_apply_template(
-                                templatePtr,
-                                msgBuffer.baseAddress,
-                                msgBuffer.count,
-                                true,
-                                &buffer,
-                                Int32(buffer.count)
-                            )
-                        }
-                        guard written > 0 else { return nil }
-                        if Int(written) >= buffer.count {
-                            buffer = [CChar](repeating: 0, count: Int(written) + 1)
-                            written = messages.withUnsafeBufferPointer { msgBuffer in
-                                llama_chat_apply_template(
-                                    templatePtr,
-                                    msgBuffer.baseAddress,
-                                    msgBuffer.count,
-                                    true,
-                                    &buffer,
-                                    Int32(buffer.count)
-                                )
-                            }
-                            guard written > 0, Int(written) < buffer.count else { return nil }
-                        }
-                        let bytes = buffer.prefix(Int(written)).map { UInt8(bitPattern: $0) }
-                        guard let formatted = String(bytes: bytes, encoding: .utf8), !formatted.isEmpty else {
-                            return nil
-                        }
-                        return formatted
-                    }
-                }
-            }
-        }
     }
 
     static func tokenize(

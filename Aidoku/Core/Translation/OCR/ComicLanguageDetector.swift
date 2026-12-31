@@ -454,30 +454,6 @@ enum ComicLanguageDetector {
         return BubbleLanguageDetection(dominant: nil, perBubble: [:])
     }
 
-    /// Detects the dominant translatable comic language across OCR bubbles on a page.
-    static func detectPageLanguage(
-        bubbles: [String],
-        chapterLanguageHint: String? = nil
-    ) -> ComicSourceLanguage? {
-        detectBubbleLanguages(bubbles: bubbles, chapterLanguageHint: chapterLanguageHint).dominant
-    }
-
-    /// Returns `true` when `text` is non-noise and matches the target page's script.
-    static func shouldIncludeBubble(_ text: String, pageLanguage: ComicSourceLanguage) -> Bool {
-        guard !isNoiseOrNonTranslatable(text) else { return false }
-
-        switch pageLanguage {
-            case .korean:
-                return containsHangul(text)
-            case .japanese:
-                return containsJapaneseKana(text) || containsCJKIdeographs(text)
-            case .chineseSimplified, .chineseTraditional:
-                return containsCJKIdeographs(text)
-            case .spanish:
-                return containsLatinLetters(text)
-        }
-    }
-
     /// Normalizes whitespace runs, de-hyphenates line breaks, and cleans punctuation spacing or compact CJK joins.
     static func normalizeBubbleText(_ text: String, usesSpaces: Bool) -> String {
         if usesSpaces {

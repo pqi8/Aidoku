@@ -44,28 +44,6 @@ struct ComicTranslationCapabilities: Sendable {
         case unavailableOS
     }
 
-    @available(iOS 16.0, *)
-    static func packStatus(
-        for source: ComicSourceLanguage,
-        to target: Locale.Language = Locale.Language(identifier: "en")
-    ) async -> PackStatus {
-        #if canImport(Translation)
-        if #available(iOS 18.0, *) {
-            return await Task.detached(priority: .userInitiated) {
-                await statusWithTimeout(source: source, target: target)
-            }.value
-        }
-        #endif
-        return .unavailableOS
-    }
-
-    static func koreanEnglishPackStatus() async -> PackStatus {
-        if #available(iOS 16.0, *) {
-            return await packStatus(for: .korean)
-        }
-        return .unavailableOS
-    }
-
     static func allPackStatuses() async -> [ComicSourceLanguage: PackStatus] {
         #if canImport(Translation)
         if #available(iOS 18.0, *) {

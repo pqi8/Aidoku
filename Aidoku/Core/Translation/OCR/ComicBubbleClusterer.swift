@@ -137,16 +137,6 @@ enum ComicBubbleClusterer {
             .map(\.observation)
     }
 
-    /// Groups line-level OCR observations into Korean speech bubbles and sorts them into reading order.
-    static func clusterLines(
-        _ lines: [OCRLineObservation],
-        imageSize: CGSize,
-        readingRightToLeft: Bool = false
-    ) -> [(text: String, rect: NormalizedRect)] {
-        clusterAllLines(lines, imageSize: imageSize, readingRightToLeft: readingRightToLeft)
-            .filter { HangulTextFilter.shouldTranslateBubble($0.text) }
-    }
-
     /// Groups line-level OCR observations across supported scripts into speech bubbles in reading order.
     static func clusterAllLines(
         _ lines: [OCRLineObservation],
