@@ -57,6 +57,8 @@ steps:
         -skipPackagePluginValidation \
         -derivedDataPath "$(pwd)/.bk-cache/DerivedData-release" \
         -clonedSourcePackagesDirPath "$(pwd)/.bk-cache/SourcePackages" \
+        SWIFT_COMPILATION_MODE=incremental \
+        DEBUG_INFORMATION_FORMAT=dwarf \
         CODE_SIGNING_ALLOWED=NO \
         CODE_SIGNING_REQUIRED=NO \
         CODE_SIGN_IDENTITY="" \
